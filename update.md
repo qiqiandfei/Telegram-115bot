@@ -2,20 +2,36 @@
 
 ## 本次更新内容
 
+### 保存路径策略
+
+新增 `save_strategy` 配置：
+```yaml
+save_strategy: ask_before_save
+```
+
+- `ask_before_save`：每次下载前询问保存目录。
+- `use_previous_by_default`：默认复用上一次保存目录，不再询问。
+
 ### 离线额度保护
 
-- 每次自动离线前检查 115 离线配额，可设置保留额度比例。
-- 达到保护阈值后停止新的自动离线任务，手动离线不受影响。
-- 批量磁力按每批最多 100 条提交，提交数量和日志统计更加准确。
+新增 `offline_protection` 配置：
 
-### 避免失败任务重复消耗额度
+```yaml
+offline_protection:
+  enable: true
+  reserve_quota: 10
+  hard_timeout_hours: 24
+  retry_cooldown_hours: 12
+  max_submit_attempts: 2
+```
 
-- 5 分钟未完成不再直接判定为失败。只要任务仍在 115 中运行，就会保留并观察，不会重复提交。
-- 任务提交前先检查 115 当前任务列表；相同磁链已经存在时直接复用，避免重复扣额。
-- 运行超过 `hard_timeout_hours` 的挂起任务才会被处理。
-- 挂起任务按 `info_hash` 精确删除，每轮最多删除 5 条并加入间隔，减少频繁调用造成的临时风控。
-- 删除后进入 `retry_cooldown_hours` 冷却期，冷却结束前不会再次提交。
-- 每个磁链最多自动提交 `max_submit_attempts` 次；达到上限后停止自动扣额并进入人工处理队列。
+- `enable`：是否启用离线额度保护；默认 `true`。
+- `reserve_quota`：预留配额百分比；默认 `10`。达到保护阈值后停止新的自动离线任务，手动离线不受影响。
+- `hard_timeout_hours`：115 任务持续运行超过多少小时后视为挂起；默认 `24` 小时。
+- `retry_cooldown_hours`：挂起任务删除后的重试冷却时间；默认 `12` 小时。
+- `max_submit_attempts`：每个磁链最多自动提交次数；默认 `2` 次。达到上限后停止自动扣额并进入人工处理队列。
+
+任务提交前会检查 115 当前任务列表，相同磁链已存在时直接复用，不会重复提交或重复消耗额度。批量磁力按每批最多 100 条提交。
 
 ### `/rl` 离线重试列表
 
@@ -45,35 +61,29 @@
 - 不再清空正在运行的任务。
 - 原来逐个删除大量失败任务的逻辑已移除，减少高频删除接口调用和临时风控。
 
-### 保存路径策略
-
-新增 `save_strategy` 配置：
-
-- `ask_before_save`：每次下载前询问保存目录。
-- `use_previous_by_default`：默认复用上一次保存目录。
-
 ## 配置说明
 
 首次升级请将 `config.yaml.example` 中以下配置复制到当前 `config.yaml`：
 
 ```yaml
-offline_protection:
-  enable: true
-  reserve_quota: 10
-  hard_timeout_hours: 24
-  retry_cooldown_hours: 12
-  max_submit_attempts: 2
-
+# 保存策略
+# ask_before_save：每次下载前询问保存目录。
+# use_previous_by_default：默认复用上一次保存目录，不再询问。
 save_strategy: ask_before_save
+
+# 离线保护配置
+offline_protection:
+  # 是否启用离线额度保护
+  enable: true
+  # 保留配额百分比；默认 `10`，即保留10%离线额度
+  reserve_quota: 10
+  # 任务运行多久仍未完成后视为挂起；默认 24 小时
+  hard_timeout_hours: 24
+  # 删除挂起任务后的重试冷却时间；默认 12 小时
+  retry_cooldown_hours: 12
+  # 每个磁链最多自动提交次数；默认 2 次
+  max_submit_attempts: 2
 ```
-
-配置含义：
-
-- `enable`：是否启用离线额度保护。
-- `reserve_quota`：保留配额百分比；默认 `10`。
-- `hard_timeout_hours`：任务运行多久仍未完成后视为挂起；默认 24 小时。
-- `retry_cooldown_hours`：删除挂起任务后的重试冷却时间；默认 12 小时。
-- `max_submit_attempts`：每个磁链最多自动提交次数；默认 2 次。
 
 ## 日常使用建议
 

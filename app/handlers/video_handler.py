@@ -10,6 +10,7 @@ from datetime import datetime
 from warnings import filterwarnings
 from telegram.warnings import PTBUserWarning
 from app.core.video_downloader import video_manager
+from app.utils.save_path_policy import should_use_previous_save_path
 
 filterwarnings(action="ignore", message=r".*CallbackQueryHandler", category=PTBUserWarning)
 # 过滤 Telethon 的异步会话实验性功能警告
@@ -139,6 +140,10 @@ async def show_directory_selection(update: Update, context: ContextTypes.DEFAULT
     
     # 添加上次保存路径按钮
     last_path = context.user_data.get('last_video_save_path')
+    if should_use_previous_save_path(last_path):
+        await submit_video_task(update, context, task_id, last_path)
+        return
+
     if last_path:
         keyboard.append([InlineKeyboardButton(f"🚀 上次保存: {last_path}", callback_data=f"quick_last_{task_id}")])
         
@@ -248,88 +253,7 @@ async def handle_category_selection(update: Update, context: ContextTypes.DEFAUL
             if not save_path:
                 await query.answer("上次保存路径已失效，请重新选择", show_alert=True)
                 return
-        
-        video_info = context.user_data.get(f"video_{task_id}")
-        if not video_info:
-            await query.edit_message_text("❌ 任务信息已过期")
-            return
-
-        # 获取原始消息对象
-        try:
-            # 优先使用收到视频时预获取的消息对象
-            target_msg = video_info.get('tg_message')
-
-            if target_msg:
-                init.logger.info(f"使用预获取消息 (ID: {target_msg.id})")
-            else:
-                # 预获取失败，实时重新查找
-                init.logger.info(f"预获取消息不可用，重新查找 (msg_id={video_info['message_id']})")
-                entity = None
-                if video_info['chat_id'] == update.effective_user.id:
-                    try:
-                        bot_info = await context.bot.get_me()
-                        entity = f"@{bot_info.username}" if bot_info.username else bot_info.id
-                    except Exception as e:
-                        init.logger.error(f"获取Bot信息失败: {e}")
-                        entity = init.bot_config.get('bot_name')
-                else:
-                    entity = video_info['chat_id']
-
-                if not entity:
-                    await query.edit_message_text("❌ 无法确定消息来源 (Entity unknown)")
-                    return
-
-                # 方法1: 精确 ID 获取
-                try:
-                    msg = await init.tg_user_client.get_messages(entity, ids=video_info['message_id'])
-                    if msg:
-                        target_msg = msg
-                        init.logger.info(f"精确获取消息成功 (ID: {msg.id})")
-                except Exception as e:
-                    init.logger.warning(f"精确获取消息失败: {e}")
-
-                # 方法2: 遍历最近消息
-                if not target_msg:
-                    try:
-                        recent_msgs = await init.tg_user_client.get_messages(entity, limit=100)
-                        for msg in recent_msgs:
-                            if msg.id == video_info['message_id']:
-                                target_msg = msg
-                                init.logger.info(f"遍历找到消息 (ID: {msg.id})")
-                                break
-                        if not target_msg:
-                            init.logger.warning(f"遍历 100 条消息仍未找到 ID={video_info['message_id']}，实体={entity}")
-                    except Exception as e:
-                        init.logger.error(f"遍历消息失败: {e}")
-
-            if not target_msg:
-                await query.edit_message_text(
-                    f"❌ 无法获取原始视频消息\n"
-                    f"消息 ID: {video_info['message_id']}\n"
-                    f"请检查 Telethon 用户客户端是否与发送视频的账号一致"
-                )
-                return
-                
-            # 提交任务到管理器
-            task_info = {
-                "task_id": task_id,
-                "file_name": video_info['file_name'],
-                "file_size": video_info['file_size'],
-                "save_path": save_path,
-                "message": target_msg,
-                "context": context,
-                "chat_id": update.effective_chat.id,
-                "message_id": query.message.message_id  # 更新这条消息的状态
-            }
-            
-            await video_manager.add_task(task_info)
-            
-            # 清理 user_data
-            del context.user_data[f"video_{task_id}"]
-            
-        except Exception as e:
-            init.logger.error(f"提交任务失败: {e}")
-            await query.edit_message_text(f"❌ 提交任务失败: {e}")
+        await submit_video_task(update, context, task_id, save_path)
 
     elif action == "back":
         task_id = parts[1]
@@ -363,6 +287,94 @@ async def handle_category_selection(update: Update, context: ContextTypes.DEFAUL
             success = await video_manager.cancel_task(task_id)
             if success:
                 await query.edit_message_text("🛑 正在取消任务...")
+
+
+async def submit_video_task(update: Update, context: ContextTypes.DEFAULT_TYPE, task_id: str, save_path: str):
+    video_info = context.user_data.get(f"video_{task_id}")
+    if not video_info:
+        if update.callback_query:
+            await update.callback_query.edit_message_text("❌ 任务信息已过期")
+        else:
+            await update.message.reply_text("❌ 任务信息已过期")
+        return
+
+    query = update.callback_query
+    error_message = query.edit_message_text if query else update.message.reply_text
+
+    try:
+        target_msg = video_info.get('tg_message')
+        if target_msg:
+            init.logger.info(f"使用预获取消息 (ID: {target_msg.id})")
+        else:
+            init.logger.info(f"预获取消息不可用，重新查找 (msg_id={video_info['message_id']})")
+            entity = None
+            if video_info['chat_id'] == update.effective_user.id:
+                try:
+                    bot_info = await context.bot.get_me()
+                    entity = f"@{bot_info.username}" if bot_info.username else bot_info.id
+                except Exception as e:
+                    init.logger.error(f"获取Bot信息失败: {e}")
+                    entity = init.bot_config.get('bot_name')
+            else:
+                entity = video_info['chat_id']
+
+            if not entity:
+                await error_message("❌ 无法确定消息来源 (Entity unknown)")
+                return
+
+            try:
+                target_msg = await init.tg_user_client.get_messages(
+                    entity, ids=video_info['message_id']
+                )
+                if target_msg:
+                    init.logger.info(f"精确获取消息成功 (ID: {target_msg.id})")
+            except Exception as e:
+                init.logger.warning(f"精确获取消息失败: {e}")
+
+            if not target_msg:
+                try:
+                    recent_msgs = await init.tg_user_client.get_messages(entity, limit=100)
+                    target_msg = next(
+                        (msg for msg in recent_msgs if msg.id == video_info['message_id']),
+                        None
+                    )
+                    if target_msg:
+                        init.logger.info(f"遍历找到消息 (ID: {target_msg.id})")
+                    else:
+                        init.logger.warning(
+                            f"遍历 100 条消息仍未找到 ID={video_info['message_id']}，实体={entity}"
+                        )
+                except Exception as e:
+                    init.logger.error(f"遍历消息失败: {e}")
+
+        if not target_msg:
+            await error_message(
+                f"❌ 无法获取原始视频消息\n"
+                f"消息 ID: {video_info['message_id']}\n"
+                f"请检查 Telethon 用户客户端是否与发送视频的账号一致"
+            )
+            return
+
+        status_message_id = query.message.message_id if query else (
+            await update.message.reply_text(
+                f"✅ 已选择保存路径: {save_path}\n正在加入上传队列..."
+            )
+        ).message_id
+        task_info = {
+            "task_id": task_id,
+            "file_name": video_info['file_name'],
+            "file_size": video_info['file_size'],
+            "save_path": save_path,
+            "message": target_msg,
+            "context": context,
+            "chat_id": update.effective_chat.id,
+            "message_id": status_message_id
+        }
+        await video_manager.add_task(task_info)
+        del context.user_data[f"video_{task_id}"]
+    except Exception as e:
+        init.logger.error(f"提交任务失败: {e}")
+        await error_message(f"❌ 提交任务失败: {e}")
 
 
 def register_video_handlers(application):

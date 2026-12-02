@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 from urllib.parse import urlparse
 from app.core.offline_task_retry import sehua_offline
 from app.core.selenium_browser import SeleniumBrowser
-from app.utils.utils import get_magnet_hash, read_yaml_file, check_magnet
+from app.utils.utils import get_magnet_hash, read_yaml_file, check_magnet, check_quota
 from app.utils.message_queue import add_task_to_queue
 import asyncio
 import requests
@@ -653,6 +653,13 @@ def get_image_name(image_url):
 
 
 def save_sehua2db(results):
+    max_allow = check_quota(len(results))
+    if max_allow <= 0:
+        init.logger.warn("当前离线配额不足，跳过入库")
+        return
+    if max_allow < len(results):
+        init.logger.warn(f"当前离线配额不足，只允许入库 {max_allow} 条记录")
+        results = results[:max_allow]
     insert_count = 0
     try:
         with SqlLiteLib() as sqlite:

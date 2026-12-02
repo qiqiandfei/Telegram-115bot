@@ -394,6 +394,43 @@ def init_db():
         );
         '''
         sqlite.execute_sql(create_table_query)
+
+        create_table_query = '''
+        CREATE TABLE IF NOT EXISTS offline_submission (
+            magnet TEXT PRIMARY KEY,
+            title TEXT,
+            save_path TEXT,
+            info_hash TEXT,
+            first_seen_at DATETIME,
+            last_seen_at DATETIME,
+            next_retry_at DATETIME,
+            retry_count INTEGER DEFAULT 0,
+            last_status INTEGER,
+            needs_manual TINYINT DEFAULT 0,
+            notified_at DATETIME,
+            completed_at DATETIME,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+        '''
+        sqlite.execute_sql(create_table_query)
+        columns = {
+            row[1]
+            for row in sqlite.query(
+                "PRAGMA table_info(offline_submission)"
+            )
+        }
+        required_columns = {
+            "title": "TEXT",
+            "save_path": "TEXT",
+            "needs_manual": "TINYINT DEFAULT 0",
+            "notified_at": "DATETIME",
+            "completed_at": "DATETIME",
+        }
+        for column, column_type in required_columns.items():
+            if column not in columns:
+                sqlite.execute_sql(
+                    f"ALTER TABLE offline_submission ADD COLUMN {column} {column_type}"
+                )
         
         create_table_query = """
         CREATE TABLE IF NOT EXISTS av_daily_update (

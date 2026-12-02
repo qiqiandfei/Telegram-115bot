@@ -344,6 +344,13 @@ async def pares_t66y_rss(rss_data, section_name, save_path, browser):
 def save2DB_t66y(results):
     if not results:
         return
+    max_allow = check_quota(len(results))
+    if max_allow <= 0:
+        init.logger.warn("当前离线配额不足，跳过入库")
+        return
+    if max_allow < len(results):
+        init.logger.warn(f"当前离线配额不足，只允许入库 {max_allow} 条记录")
+        results = results[:max_allow]
     insert_count = 0
     section_name = ""
     with SqlLiteLib() as sqlite:

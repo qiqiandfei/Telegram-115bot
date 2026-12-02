@@ -40,6 +40,10 @@ access_token: your_access_token
 refresh_token: your_refresh_token
 
 #############################################115离线下载设置###################################
+# 保存策略：ask_before_save | use_previous_by_default
+# ask_before_save: 每次保存前询问
+# use_previous_by_default: 默认使用上一次的保存目录，不再询问
+save_strategy: ask_before_save
 # 下载完成后自动删除文件夹中的广告文件
 clean_policy:
   # 是否开启自动清理 on: 开启 off: 关闭
@@ -222,6 +226,7 @@ rsshub:
     notify_me: true
     # 按年月整理，开启后会自动在保存目录创建年月的文件夹
     sort_by_year_month: false
+
   # 草榴1024
   t66y:
     # 订阅超时
@@ -244,3 +249,18 @@ rsshub:
     notify_me: true
     # 按年月整理，开启后会自动在保存目录创建年月的文件夹
     sort_by_year_month: false
+
+######################################离线保护#######################################
+# 设置离线保护后，不会再自动触发AV日更，98堂，Javbus, t66y的下载，次月自动恢复。建议设置，永V也扛不住了~ 手动离线不会受影响
+offline_protection:
+  # 是否启用离线保护
+  enable: true
+  # 离线额度预留%
+  # 默认10 若每月配额为1500 则至少保留150配额，按比例计算
+  reserve_quota: 10
+  # 115任务持续未完成多久后视为挂起；挂起任务会限速精确删除
+  hard_timeout_hours: 24
+  # 删除挂起任务后的重试冷却时间
+  retry_cooldown_hours: 12
+  # 每个磁链最多创建离线任务的次数，达到上限后停止自动提交
+  max_submit_attempts: 2

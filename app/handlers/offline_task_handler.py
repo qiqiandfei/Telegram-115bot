@@ -6,6 +6,7 @@ from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ContextTypes, CommandHandler, MessageHandler, filters, CallbackQueryHandler
 from app.utils.message_queue import add_task_to_queue
 import time
+import hashlib
 from warnings import filterwarnings
 from telegram.warnings import PTBUserWarning
 from telegram.error import TelegramError
@@ -145,40 +146,162 @@ def try_to_offline2115_again():
                     success_list.append(task['info_hash'])
                     
                 else:
-                    init.logger.warn(f"重试任务 {title} 下载超时！")
+                    init.logger.warn(f"重试任务 {title} 尚未完成，保留115任务并增加重试计数")
                     # 更新重试次数
                     update_retry_time(task_id)
-                    # 删除失败资源
-                    init.openapi_115.del_offline_task(task['info_hash'])
                 break
-    # 清除云端任务
-    for info_hash in success_list:
-        init.logger.info(f"清除云端任务 {info_hash} ...")
-        init.openapi_115.del_offline_task(info_hash, del_source_file=0)
-        time.sleep(2)
+    from app.core.offline_task_retry import (
+        cleanup_terminal_offline_tasks,
+        notify_manual_intervention,
+    )
+    cleanup_terminal_offline_tasks()
+    notify_manual_intervention()
     
+
+
+PAGE_SIZE = 5
+
+
+def _get_manual_retry_page(page=1):
+    """获取指定页的人工处理任务。"""
+    with SqlLiteLib() as sqlite:
+        manual_count = sqlite.query_one(
+            "SELECT COUNT(*) FROM offline_submission WHERE needs_manual=1"
+        ) or 0
+        total_pages = max(1, (manual_count + PAGE_SIZE - 1) // PAGE_SIZE)
+        page = max(1, min(int(page), total_pages))
+        manual_list = sqlite.query_all(
+            """
+            SELECT * FROM offline_submission
+            WHERE needs_manual = 1
+            ORDER BY last_seen_at DESC, magnet ASC
+            LIMIT ? OFFSET ?
+            """,
+            (PAGE_SIZE, (page - 1) * PAGE_SIZE),
+        )
+    return page, total_pages, manual_count, manual_list
+
+
+def _build_retry_list(page=1):
+    """构造重试列表消息和操作按钮。"""
+    retry_list = get_failed_tasks()
+    page, total_pages, manual_count, manual_list = _get_manual_retry_page(page)
+
+    lines = [
+        "需要人工处理的自动离线任务：",
+        f"共有 {manual_count} 条；第 {page}/{total_pages} 页。",
+    ]
+    keyboard = []
+    for local_index, task in enumerate(manual_list, 1):
+        token = hashlib.sha1(task['magnet'].encode()).hexdigest()[:12]
+        title = task.get('title') or task['magnet']
+        lines.append(
+            f"{local_index}. {title}\n"
+            f"重试次数：{task.get('retry_count', 0)}\n"
+            f"磁链：{task['magnet']}"
+        )
+        keyboard.append([
+            InlineKeyboardButton(
+                f"重试 {local_index}",
+                callback_data=f"mr_{token}_{page}",
+            ),
+            InlineKeyboardButton(
+                f"忽略 {local_index}",
+                callback_data=f"mi_{token}_{page}",
+            ),
+        ])
+
+    if total_pages > 1:
+        navigation = []
+        if page > 1:
+            if page > 2:
+                navigation.append(InlineKeyboardButton(
+                    "首页",
+                    callback_data="rl_page_1",
+                ))
+            navigation.append(InlineKeyboardButton(
+                "⬅️ 上一页",
+                callback_data=f"rl_page_{page - 1}",
+            ))
+        if page < total_pages:
+            navigation.append(InlineKeyboardButton(
+                "下一页 ➡️",
+                callback_data=f"rl_page_{page + 1}",
+            ))
+            if page < total_pages - 1:
+                navigation.append(InlineKeyboardButton(
+                    "末页",
+                    callback_data=f"rl_page_{total_pages}",
+                ))
+        keyboard.append(navigation)
+
+    if retry_list:
+        lines.append(
+            f"\n手动下载重试列表另有 {len(retry_list)} 条，可使用“清空手动列表”。"
+        )
+        keyboard.append([
+            InlineKeyboardButton("清空手动列表", callback_data="clear_all")
+        ])
+    if manual_list:
+        keyboard.append([
+            InlineKeyboardButton(
+                f"本页重试（{len(manual_list)}）",
+                callback_data=f"page_retry_{page}",
+            ),
+            InlineKeyboardButton(
+                f"本页忽略（{len(manual_list)}）",
+                callback_data=f"page_ignore_{page}",
+            ),
+        ])
+    if manual_count:
+        keyboard.append([
+            InlineKeyboardButton(f"全部重试（{manual_count}）", callback_data="bulk_retry"),
+            InlineKeyboardButton(f"全部忽略（{manual_count}）", callback_data="bulk_ignore"),
+        ])
+    keyboard.append([InlineKeyboardButton("关闭", callback_data="return")])
+
+    return "\n\n".join(lines), InlineKeyboardMarkup(keyboard), manual_count
+
+
+async def _render_retry_list(message, page=1):
+    """在命令消息或回调消息上刷新重试列表。"""
+    text, keyboard, manual_count = _build_retry_list(page)
+    retry_count = len(get_failed_tasks())
+    if not manual_count and not retry_count:
+        text = "🈳当前没有需要处理的重试任务"
+        keyboard = None
+    if hasattr(message, "edit_message_text"):
+        await message.edit_message_text(text, reply_markup=keyboard)
+    else:
+        await message.reply_text(text, reply_markup=keyboard)
 
 
 async def view_retry_list(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """查看重试任务列表"""
-    retry_list = get_failed_tasks()
-    if not retry_list:
-        await update.message.reply_text("🈳当前重试列表为空")
-        return
-   
-    retry_text = "**重试列表：**\n\n"
-    for i, task in enumerate(retry_list):
-        # 使用magnet字段显示，因为offline_task表中可能没有title字段
-        retry_text += f"{i + 1}\\. `{task['title']}`\n"
-    
-    # 显示重试任务列表
-    keyboard = [
-        [InlineKeyboardButton("清空所有", callback_data="clear_all")],
-        [InlineKeyboardButton("返回", callback_data="return")]
-    ]
-    reply_markup = InlineKeyboardMarkup(keyboard)
+    """查看手动电影重试和自动离线失败任务。"""
+    await _render_retry_list(update.message)
 
-    await update.message.reply_text(retry_text, reply_markup=reply_markup, parse_mode='MarkdownV2')
+
+async def handle_retry_list_page(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """切换重试列表分页，或从确认页面返回列表。"""
+    query = update.callback_query
+    await query.answer()
+    page = int(query.data.rsplit("_", 1)[1])
+    await _render_retry_list(query, page)
+
+
+def _find_submission_by_token(token):
+    with SqlLiteLib() as sqlite:
+        rows = sqlite.query_all(
+            "SELECT magnet FROM offline_submission WHERE needs_manual=1"
+        )
+    return next(
+        (
+            row['magnet']
+            for row in rows
+            if hashlib.sha1(row['magnet'].encode()).hexdigest()[:12] == token
+        ),
+        None,
+    )
     
     
 async def handle_clear_retry_list(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -194,6 +317,160 @@ async def handle_clear_retry_list(update: Update, context: ContextTypes.DEFAULT_
         await query.edit_message_text("操作已取消")
 
 
+async def handle_manual_offline_decision(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    action, token, page = query.data.split("_", 2)
+    magnet = _find_submission_by_token(token)
+    if not magnet:
+        await query.answer("该任务已处理或不存在。", show_alert=True)
+        await _render_retry_list(query, page)
+        return
+
+    if action == "mr":
+        with SqlLiteLib() as sqlite:
+            sqlite.execute_sql(
+                """
+                UPDATE offline_submission
+                SET retry_count = 0,
+                    needs_manual = 0,
+                    next_retry_at = NULL,
+                    notified_at = NULL
+                WHERE magnet = ?
+                """,
+                (magnet,),
+            )
+        message = "已重置任务，将在下一次定时任务中重新提交。"
+    else:
+        with SqlLiteLib() as sqlite:
+            sqlite.execute_sql(
+                """
+                UPDATE offline_submission
+                SET needs_manual = -1,
+                    next_retry_at = NULL,
+                    notified_at = datetime('now')
+                WHERE magnet = ?
+                """,
+                (magnet,),
+            )
+        message = "已忽略任务，后续不会再自动提交或扣额度。"
+    await query.answer(message, show_alert=False)
+    await _render_retry_list(query, page)
+
+
+async def handle_bulk_offline_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    callback_data = query.data
+    is_page_action = callback_data.startswith(("page_", "confirm_page_"))
+    page = (
+        int(callback_data.rsplit("_", 1)[1])
+        if is_page_action
+        else 1
+    )
+    _, _, manual_count, manual_list = _get_manual_retry_page(page)
+    count = len(manual_list) if is_page_action else manual_count
+    action = callback_data.rsplit("_", 1)[-1]
+    if is_page_action:
+        action = (
+            callback_data
+            .removeprefix("confirm_")
+            .removeprefix("page_")
+            .rsplit("_", 1)[0]
+        )
+
+    if callback_data.startswith(("bulk_", "page_")):
+        await query.answer()
+        scope = f"本页这 {count} 个" if is_page_action else f"这 {count} 个"
+        if action == "retry":
+            text = (
+                f"确定让{scope}任务全部重新自动提交吗？\n\n"
+                "每个任务最多会再次使用一轮离线额度。"
+            )
+            confirm_callback = (
+                f"confirm_page_retry_{page}"
+                if is_page_action
+                else "confirm_bulk_retry"
+            )
+        else:
+            text = (
+                f"确定忽略{scope}任务吗？\n\n"
+                "之后不会自动提交，也不会继续消耗额度。"
+            )
+            confirm_callback = (
+                f"confirm_page_ignore_{page}"
+                if is_page_action
+                else "confirm_bulk_ignore"
+            )
+        await query.edit_message_text(
+            text,
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("确认", callback_data=confirm_callback),
+                InlineKeyboardButton("取消", callback_data=f"rl_page_{page}"),
+            ]]),
+        )
+        return
+
+    magnets = [task['magnet'] for task in manual_list] if is_page_action else None
+    if not count:
+        await query.answer("这些任务已被处理或不存在。", show_alert=True)
+        await _render_retry_list(query, page)
+        return
+
+    if action == "retry":
+        with SqlLiteLib() as sqlite:
+            if magnets is None:
+                sqlite.execute_sql(
+                    """
+                    UPDATE offline_submission
+                    SET retry_count = 0,
+                        needs_manual = 0,
+                        next_retry_at = NULL,
+                        notified_at = NULL
+                    WHERE needs_manual = 1
+                    """
+                )
+            else:
+                placeholders = ", ".join("?" for _ in magnets)
+                sqlite.execute_sql(
+                    f"""
+                    UPDATE offline_submission
+                    SET retry_count = 0,
+                        needs_manual = 0,
+                        next_retry_at = NULL,
+                        notified_at = NULL
+                    WHERE needs_manual = 1 AND magnet IN ({placeholders})
+                    """,
+                    tuple(magnets),
+                )
+        message = f"已重置 {count} 个任务，将在下一次定时任务重新提交。"
+    else:
+        with SqlLiteLib() as sqlite:
+            if magnets is None:
+                sqlite.execute_sql(
+                    """
+                    UPDATE offline_submission
+                    SET needs_manual = -1,
+                        next_retry_at = NULL,
+                        notified_at = datetime('now')
+                    WHERE needs_manual = 1
+                    """
+                )
+            else:
+                placeholders = ", ".join("?" for _ in magnets)
+                sqlite.execute_sql(
+                    f"""
+                    UPDATE offline_submission
+                    SET needs_manual = -1,
+                        next_retry_at = NULL,
+                        notified_at = datetime('now')
+                    WHERE needs_manual = 1 AND magnet IN ({placeholders})
+                    """,
+                    tuple(magnets),
+                )
+        message = f"已忽略 {count} 个任务，后续不会自动提交或扣额。"
+    await query.answer(message, show_alert=False)
+    await _render_retry_list(query, page)
+
+
 def register_offline_task_handlers(application):
     """注册离线任务处理器"""
     # 添加独立的命令处理器用于查看重试列表
@@ -201,4 +478,23 @@ def register_offline_task_handlers(application):
     
     # 添加独立的清空重试列表处理器
     application.add_handler(CallbackQueryHandler(handle_clear_retry_list, pattern="^(clear_all|return)$"))
+    application.add_handler(
+        CallbackQueryHandler(handle_retry_list_page, pattern=r"^rl_page_\d+$")
+    )
+    application.add_handler(
+        CallbackQueryHandler(
+            handle_manual_offline_decision,
+            pattern=r"^m[ri]_[0-9a-f]{12}_\d+$",
+        )
+    )
+    application.add_handler(
+        CallbackQueryHandler(
+            handle_bulk_offline_action,
+            pattern=(
+                r"^(bulk_retry|bulk_ignore|confirm_bulk_retry|"
+                r"confirm_bulk_ignore|page_(retry|ignore)_\d+|"
+                r"confirm_page_(retry|ignore)_\d+)$"
+            ),
+        )
+    )
     init.logger.info("✅ Offline Task处理器已注册")

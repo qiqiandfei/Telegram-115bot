@@ -11,6 +11,7 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 from app.utils.cover_capture import get_av_cover
 from telegram.helpers import escape_markdown
+from app.utils.save_path_policy import should_use_previous_save_path
 
 # 全局线程池，用于处理下载任务
 download_executor = ThreadPoolExecutor(max_workers=5, thread_name_prefix="AV_Download")
@@ -27,9 +28,12 @@ async def start_av_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if context.args:
         av_number = " ".join(context.args)
+        context.user_data.pop("dl_links", None)
         context.user_data["av_number"] = av_number  # 将用户参数存储起来
     else:
         await update.message.reply_text("⚠️ 请在'/av '命令后输入车牌！")
+        return ConversationHandler.END
+    if await submit_with_previous_save_path(update, context):
         return ConversationHandler.END
     # 显示主分类（电影/剧集）
     keyboard = [
@@ -58,6 +62,9 @@ async def start_batch_download_command(update: Update, context: ContextTypes.DEF
         return ConversationHandler.END
     
     context.user_data["dl_links"] = update.message.text
+    context.user_data.pop("av_number", None)
+    if await submit_with_previous_save_path(update, context):
+        return ConversationHandler.END
     # 显示主分类（电影/剧集）
     keyboard = [
         [InlineKeyboardButton(f"📁 {category['display_name']}", callback_data=category['name'])] for category in
@@ -94,6 +101,9 @@ async def download_from_file(update: Update, context: ContextTypes.DEFAULT_TYPE)
     # 提取每行的链接
     links = check_file(text_content)
     context.user_data["dl_links"] = links
+    context.user_data.pop("av_number", None)
+    if await submit_with_previous_save_path(update, context):
+        return ConversationHandler.END
     # 显示主分类（电影/剧集）
     keyboard = [
         [InlineKeyboardButton(f"📁 {category['display_name']}", callback_data=category['name'])] for category in
@@ -108,6 +118,35 @@ async def download_from_file(update: Update, context: ContextTypes.DEFAULT_TYPE)
     await context.bot.send_message(chat_id=update.effective_chat.id, text="❓请选择要保存到哪个分类：",
                                    reply_markup=reply_markup)
     return SELECT_MAIN_CATEGORY
+
+
+async def submit_with_previous_save_path(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    last_path = getattr(init, "bot_session", {}).get("av_last_save")
+    if not should_use_previous_save_path(last_path):
+        return False
+
+    user_id = update.effective_user.id
+    if "dl_links" in context.user_data:
+        magnet_links = context.user_data["dl_links"]
+        await update.message.reply_text(
+            f"✅ 已为您添加{len(magnet_links.splitlines())}个链接到下载队列！"
+            f"\n保存路径: {last_path}\n请稍后..."
+        )
+        download_executor.submit(batch_download_task, magnet_links, last_path, user_id)
+        return True
+
+    av_number = context.user_data["av_number"]
+    status_message = await update.message.reply_text(f"🔍 正在搜索 [{av_number}] 的磁力链接...")
+    av_result = get_av_result(av_number)
+    if not av_result:
+        await status_message.edit_text(f"😵‍💫很遗憾，没有找到{av_number.upper()}的对应磁力~")
+        return True
+
+    await status_message.edit_text(
+        f"✅ [{av_number}] 已为您添加到下载队列！\n保存路径: {last_path}\n请稍后..."
+    )
+    download_executor.submit(download_task, av_result, av_number, last_path, user_id)
+    return True
 
 
 async def select_main_category(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -376,9 +415,7 @@ def batch_download_task(magnet_links, save_path, user_id):
                     success_count += 1
                     success_list.append(task['info_hash'])
                 else:
-                    init.logger.warn(f"[{task['name']}] 离线下载失败或未完成!")
-                    # 删除离线失败的文件
-                    init.openapi_115.del_offline_task(task['info_hash'])
+                    init.logger.warn(f"[{task['name']}] 尚未完成，保留运行中的115任务")
                 break
     message = f"✅ 批量离线任务完成！\n离线成功: {success_count}/{len(valid_links)}\n保存目录: {save_path}"
     
@@ -387,8 +424,8 @@ def batch_download_task(magnet_links, save_path, user_id):
     # 删除垃圾文件
     init.openapi_115.auto_clean_all(save_path)
     
-    # 清空离线任务
-    init.openapi_115.clear_cloud_task()
+    from app.core.offline_task_retry import cleanup_terminal_offline_tasks
+    cleanup_terminal_offline_tasks()
                     
 
 def split_list_compact(original_list, chunk_size=100):

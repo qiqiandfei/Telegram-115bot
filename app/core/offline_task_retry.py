@@ -5,11 +5,240 @@ import os
 import asyncio
 import shutil
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timedelta
 from app.utils.sqlitelib import *
 from app.utils.message_queue import add_task_to_queue
+from app.utils.utils import check_quota
 from telegram.helpers import escape_markdown
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+
+STALE_DELETE_LIMIT_PER_RUN = 5
+DEFAULT_HARD_TIMEOUT_HOURS = 24
+DEFAULT_RETRY_COOLDOWN_HOURS = 12
+DEFAULT_MAX_SUBMIT_ATTEMPTS = 2
+_stale_delete_count = 0
+_manual_intervention_magnets = set()
+
+
+def _offline_policy():
+    config = init.bot_config.get('offline_protection', {})
+    return (
+        max(1, int(config.get('hard_timeout_hours', DEFAULT_HARD_TIMEOUT_HOURS))),
+        max(1, int(config.get('retry_cooldown_hours', DEFAULT_RETRY_COOLDOWN_HOURS))),
+        max(1, int(config.get('max_submit_attempts', DEFAULT_MAX_SUBMIT_ATTEMPTS))),
+    )
+
+
+def _task_by_url(tasks):
+    return {
+        task.get('url'): task
+        for task in (tasks or [])
+        if task.get('url')
+    }
+
+
+def _parse_db_time(value):
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _remember_active_tasks(active_tasks):
+    if not active_tasks:
+        return
+    with SqlLiteLib() as sqlite:
+        for task in active_tasks:
+            sqlite.execute_sql(
+                """
+                INSERT INTO offline_submission
+                    (magnet, info_hash, first_seen_at, last_seen_at, last_status)
+                VALUES (?, ?, datetime('now'), datetime('now'), ?)
+                ON CONFLICT(magnet) DO UPDATE SET
+                    info_hash = COALESCE(excluded.info_hash, offline_submission.info_hash),
+                    last_seen_at = excluded.last_seen_at,
+                    last_status = excluded.last_status
+                """,
+                (task['url'], task.get('info_hash'), task.get('status')),
+            )
+
+
+def _record_submissions(magnets):
+    with SqlLiteLib() as sqlite:
+        for magnet in magnets:
+            sqlite.execute_sql(
+                """
+                INSERT INTO offline_submission
+                    (magnet, first_seen_at, last_seen_at, retry_count)
+                VALUES (?, datetime('now'), datetime('now'), 1)
+                ON CONFLICT(magnet) DO UPDATE SET
+                    first_seen_at = datetime('now'),
+                    last_seen_at = datetime('now'),
+                    next_retry_at = NULL,
+                    needs_manual = 0,
+                    notified_at = NULL,
+                    retry_count = offline_submission.retry_count + 1
+                """,
+                (magnet,),
+            )
+
+
+def _filter_pending_offline_items(items):
+    global _stale_delete_count, _manual_intervention_magnets
+
+    if not items:
+        return []
+
+    active_by_url = _task_by_url(init.openapi_115.get_offline_tasks())
+    _remember_active_tasks(active_by_url.values())
+    hard_timeout_hours, retry_cooldown_hours, max_submit_attempts = _offline_policy()
+
+    with SqlLiteLib() as sqlite:
+        tracked = {
+            row['magnet']: row
+            for row in sqlite.query_all(
+                "SELECT * FROM offline_submission WHERE magnet IN ({})".format(
+                    ",".join("?" for _ in items)
+                ),
+                tuple(item['magnet'] for item in items),
+            )
+        }
+
+    now = datetime.now()
+    pending = []
+    for item in items:
+        magnet = item.get('magnet')
+        if not magnet:
+            continue
+
+        active_task = active_by_url.get(magnet)
+        tracked_task = tracked.get(magnet, {})
+        next_retry_at = _parse_db_time(tracked_task.get('next_retry_at'))
+        if int(tracked_task.get('needs_manual') or 0) == -1:
+            continue
+        if next_retry_at and next_retry_at > now:
+            init.logger.info(
+                f"任务[{item.get('title', magnet)}]处于重试冷却期，跳过重复提交"
+            )
+            continue
+
+        if not active_task:
+            retry_count = int(tracked_task.get('retry_count') or 0)
+            if retry_count >= max_submit_attempts:
+                with SqlLiteLib() as sqlite:
+                    sqlite.execute_sql(
+                        """
+                        UPDATE offline_submission
+                        SET title = ?, save_path = ?, needs_manual = 1
+                        WHERE magnet = ?
+                        """,
+                        (item.get('title'), item.get('save_path'), magnet),
+                    )
+                if not tracked_task.get('notified_at'):
+                    _manual_intervention_magnets.add(magnet)
+                init.logger.error(
+                    f"任务[{item.get('title', magnet)}]已提交 {retry_count} 次，"
+                    f"达到上限 {max_submit_attempts}，不再自动扣除额度"
+                )
+                continue
+            pending.append(item)
+            continue
+
+        completed = (
+            active_task.get('status') == 2
+            and active_task.get('percentDone') == 100
+        )
+        if completed:
+            init.logger.info(f"任务[{active_task.get('name', magnet)}]已完成，等待本轮收尾处理")
+            continue
+
+        first_seen_at = _parse_db_time(tracked_task.get('first_seen_at'))
+        age = now - first_seen_at if first_seen_at else timedelta()
+        if age < timedelta(hours=hard_timeout_hours):
+            init.logger.info(
+                f"任务[{active_task.get('name', magnet)}]仍在115中运行，"
+                f"跳过重复提交（已观察 {age.total_seconds() // 60:.0f} 分钟）"
+            )
+            continue
+
+        with SqlLiteLib() as sqlite:
+            sqlite.execute_sql(
+                """
+                UPDATE offline_submission
+                SET next_retry_at = datetime('now', ?)
+                WHERE magnet = ?
+                """,
+                (f"+{retry_cooldown_hours} hours", magnet),
+            )
+
+        if _stale_delete_count >= STALE_DELETE_LIMIT_PER_RUN:
+            init.logger.warn(
+                f"任务[{active_task.get('name', magnet)}]已超过硬超时，"
+                "本轮删除限额已满，稍后处理"
+            )
+            continue
+
+        init.logger.warn(
+            f"任务[{active_task.get('name', magnet)}]已超过 "
+            f"{hard_timeout_hours} 小时，精确删除后进入冷却"
+        )
+        if init.openapi_115.del_offline_task(active_task.get('info_hash')):
+            _stale_delete_count += 1
+            time.sleep(2)
+
+    return pending
+
+
+def cleanup_terminal_offline_tasks():
+    """批量清理115已失败和已完成任务，不触碰运行中的任务。"""
+    failed_cleared = init.openapi_115.clear_cloud_task(flag=2)
+    time.sleep(3)
+    completed_cleared = init.openapi_115.clear_cloud_task(flag=0)
+    return failed_cleared is True and completed_cleared is True
+
+
+def mark_submission_completed(magnet):
+    with SqlLiteLib() as sqlite:
+        sqlite.execute_sql(
+            """
+            UPDATE offline_submission
+            SET needs_manual = 0,
+                next_retry_at = NULL,
+                completed_at = datetime('now')
+            WHERE magnet = ?
+            """,
+            (magnet,),
+        )
+
+
+def notify_manual_intervention():
+    if not _manual_intervention_magnets:
+        return
+    with SqlLiteLib() as sqlite:
+        count = sqlite.query_one(
+            "SELECT COUNT(*) FROM offline_submission WHERE needs_manual=1"
+        )
+    if not count:
+        return
+
+    queued = add_task_to_queue(
+        init.bot_config['allowed_user'],
+        None,
+        f"⚠️ 有 {count} 个离线任务已达到自动重试上限，已停止自动扣除额度。\n"
+        "请发送 /rl 查看任务；可逐条重置重试或忽略。",
+    )
+    if queued:
+        with SqlLiteLib() as sqlite:
+            sqlite.execute_sql(
+                """
+                UPDATE offline_submission
+                SET notified_at = datetime('now')
+                WHERE needs_manual = 1 AND notified_at IS NULL
+                """
+            )
+        _manual_intervention_magnets.clear()
 
 
 def wait_for_message_queue_completion(task_name="任务", timeout=0):
@@ -57,6 +286,8 @@ def wait_for_message_queue_completion(task_name="任务", timeout=0):
 
 
 def offline_task_retry():
+    global _stale_delete_count
+    _stale_delete_count = 0
     init.logger.info("开始涩花离线任务...")
     sehua_offline()
     init.logger.info("开始AV日更离线任务...")
@@ -65,6 +296,7 @@ def offline_task_retry():
     t66y_offline()
     init.logger.info("开始JavBus离线任务...")
     javbus_offline()
+    notify_manual_intervention()
 
 
 def sehua_offline():
@@ -84,6 +316,9 @@ def sehua_offline():
             check_results.extend(results)
             # 分批处理，每100个任务一批
             offline_groups = create_offline_group_by_save_path(results)
+            if offline_groups is None:
+                init.logger.warn("离线配额不足，跳过新任务提交")
+                continue
             if offline_groups:
                 for save_path, batches in offline_groups.items():
                     # 按年月分类存储
@@ -139,9 +374,7 @@ def sehua_offline():
                     else:
                         success_task.append({"task": task, "save_path": save_path})
                 else:
-                    init.logger.warn(f"{item['title']} 离线下载失败或未完成。")
-                    # 删除离线失败的文件
-                    init.openapi_115.del_offline_task(task['info_hash'])
+                    init.logger.warn(f"{item['title']} 尚未完成，保留运行中的115任务")
                 break
     # 等待消息队列处理完成，避免在消息发送期间删除图片文件
     wait_for_message_queue_completion("涩花")
@@ -181,7 +414,6 @@ def sehua_offline():
             add_task_to_queue(init.bot_config['allowed_user'], f"{init.IMAGE_PATH}/sehua_daily_update.png", final_message)
         else:
             add_task_to_queue(init.bot_config['allowed_user'], f"{init.IMAGE_PATH}/teacher_pto.jpg", final_message)
-            return
     
     # 删除垃圾文件 创建strm文件
     for path in save_path_list:
@@ -189,8 +421,7 @@ def sehua_offline():
         result = init.openapi_115.find_all_voideos(path, success_task, time_stamp)
         generate_strm_file(result)
     
-    # 清空已完成的离线任务
-    init.openapi_115.clear_cloud_task()
+    cleanup_terminal_offline_tasks()
     
     # 删除临时文件
     del_images(images)
@@ -227,6 +458,7 @@ def sehua_success_proccesser(item, save_path, task, success_list):
         sql_update = "UPDATE sehua_data SET is_download=1 WHERE id=?"
         params_update = (id,)
         sqlite.execute_sql(sql_update, params_update)
+    mark_submission_completed(magnet)
     
     init.logger.info(f"{title} 离线下载成功！")
     
@@ -303,6 +535,9 @@ def av_daily_offline():
     
     # 分批处理，每100个任务一批
     create_offline_url_list = create_offline_url(update_list)
+    if create_offline_url_list is None:
+        init.logger.warn("没有生成任何离线任务，可能是离线配额不足~")
+        return
     save_path = init.bot_config.get('av_daily_update', {}).get('save_path', '/AV/日更')
     # 按年月分类存储
     save_path = add_year_month_to_path(init.bot_config.get('av_daily_update', {}).get('sort_by_year_month', False), save_path)
@@ -331,9 +566,7 @@ def av_daily_offline():
                     success_task.append({"task": task, "save_path": save_path})
                     item['success'] = True
                 else:
-                    init.logger.warn(f"{item['av_number']} 离线下载失败或未完成。")
-                    # 删除离线失败的文件
-                    init.openapi_115.del_offline_task(task['info_hash'])
+                    init.logger.warn(f"{item['av_number']} 尚未完成，保留运行中的115任务")
                 break
             
     # 等待消息队列处理完成，避免在消息发送期间进行清理操作
@@ -356,8 +589,7 @@ def av_daily_offline():
     result = init.openapi_115.find_all_voideos(save_path, success_task, time_stamp)
     generate_strm_file(result)
     
-    # 清空已完成的离线任务
-    init.openapi_115.clear_cloud_task()
+    cleanup_terminal_offline_tasks()
     
     
 def av_daily_success_proccesser(item, task, save_path):
@@ -367,6 +599,7 @@ def av_daily_success_proccesser(item, task, save_path):
         sql_update = "UPDATE av_daily_update SET is_download=1 WHERE id=?"
         params_update = (item['id'],)
         sqlite.execute_sql(sql_update, params_update)
+    mark_submission_completed(item['magnet'])
     
     init.logger.info(f"{item['av_number'].upper()} 离线下载完成！")
     
@@ -402,43 +635,58 @@ def offline2115(offline_tasks, task_count, save_path):
         init.logger.error(f"{task_count}个离线任务添加离线失败!")
     else:
         init.logger.info(f"{task_count}个离线任务添加离线成功!")
+        _record_submissions(offline_tasks.splitlines())
 
     time.sleep(2)
 
+def _batch_offline_magnets(magnets):
+    batches = []
+    current_batch = []
+    for magnet in magnets:
+        current_batch.append(magnet)
+        if len(current_batch) == 100:
+            batches.append("\n".join(current_batch))
+            current_batch = []
+    if current_batch:
+        batches.append("\n".join(current_batch))
+    return batches
+
+
 def create_offline_url(res_list):
-    offline_tasks = ""
-    offline_tasks_list = []
-    index = 0
-    # quota_info = init.openapi_115.get_quota_info()
-    # left_offline_quota = quota_info['count'] - quota_info['used']
-    # # 离线配额不足
-    # if left_offline_quota < len(res_list):
-    #     return None
+    res_list = _filter_pending_offline_items(res_list)
+    allow_download = check_quota(len(res_list))
+    if allow_download == 0:
+        if res_list:
+            init.logger.warn(f"离线配额不足，跳过本次{len(res_list)}个离线任务！")
+            return None
+        return []
+    if allow_download < len(res_list):
+        init.logger.warn(f"离线配额即将不足，只允许 {allow_download} 个任务离线，其余{len(res_list) - allow_download}任务自动丢弃~")
+        res_list = res_list[:allow_download]
+
+    magnets = []
     for item in res_list:
         if not item['magnet']:
             init.logger.warn(f"跳过无效的离线任务，标题: {item['title']}，下载链接为空")
             continue
-        offline_tasks += item['magnet'] + "\n"
-        index += 1
-        if index == 100:
-            offline_tasks_list.append(offline_tasks[:-1])  # 去掉最后的换行符
-            offline_tasks = ""
-            index = 0
-    if offline_tasks:
-        offline_tasks_list.append(offline_tasks[:-1])  # 去掉最后的换行符
-    return offline_tasks_list
+        magnets.append(item['magnet'])
+    return _batch_offline_magnets(magnets)
 
 
 def create_offline_group_by_save_path(res_list):
     """
     根据保存路径分组离线任务，每个路径下的任务不超过100个
     """
-    # quota_info = init.openapi_115.get_quota_info()
-    # left_offline_quota = quota_info['count'] - quota_info['used']
-    
-    # # 离线配额不足
-    # if left_offline_quota < len(res_list):
-    #     return None
+    res_list = _filter_pending_offline_items(res_list)
+    allow_download = check_quota(len(res_list))
+    if allow_download == 0:
+        if res_list:
+            init.logger.warn(f"离线配额不足，跳过本次{len(res_list)}个离线任务！")
+            return None
+        return {}
+    if allow_download < len(res_list):
+        init.logger.warn(f"离线配额即将不足，只允许 {allow_download} 个任务离线，其余{len(res_list) - allow_download}任务自动丢弃~")
+        res_list = res_list[:allow_download]
     
     # 按保存路径分组
     path_groups = {}
@@ -453,28 +701,10 @@ def create_offline_group_by_save_path(res_list):
         path_groups[save_path].append(item['magnet'])
     
     # 每个路径下的任务分批处理，每批最多100个
-    result = {}
-    for save_path, magnets in path_groups.items():
-        batches = []
-        current_batch = ""
-        count = 0
-        
-        for magnet in magnets:
-            current_batch += magnet + "\n"
-            count += 1
-            
-            if count == 100:
-                batches.append(current_batch[:-1])  # 去掉最后的换行符
-                current_batch = ""
-                count = 0
-        
-        # 添加剩余的任务
-        if current_batch:
-            batches.append(current_batch[:-1])  # 去掉最后的换行符
-            
-        result[save_path] = batches
-    
-    return result
+    return {
+        save_path: _batch_offline_magnets(magnets)
+        for save_path, magnets in path_groups.items()
+    }
 
 def push2aria2(save_path, user_id, cover_image, message):
     # 为Aria2推送创建任务ID系统
@@ -516,6 +746,9 @@ def t66y_offline():
         
         # 分批处理
         offline_groups = create_offline_group_by_save_path(results)
+        if offline_groups is None:
+            init.logger.warn("离线配额不足，跳过新任务提交")
+            return
         if offline_groups:
             for save_path, batches in offline_groups.items():
                 # 按年月分类存储
@@ -559,9 +792,7 @@ def t66y_offline():
                     success_task.append({"task": task, "save_path": save_path})
                     section_stats[section_name]['success'] += 1
                 else:
-                    init.logger.warn(f"{item['title']} 离线下载失败或未完成。")
-                    # 删除离线失败的文件
-                    init.openapi_115.del_offline_task(task['info_hash'])
+                    init.logger.warn(f"{item['title']} 尚未完成，保留运行中的115任务")
                 break
     
     # 等待消息队列处理完成
@@ -591,8 +822,7 @@ def t66y_offline():
         result = init.openapi_115.find_all_voideos(path, success_task, time_stamp)
         generate_strm_file(result)
         
-    # 清空已完成的离线任务
-    init.openapi_115.clear_cloud_task()
+    cleanup_terminal_offline_tasks()
 
 
 def t66y_success_proccesser(item, save_path, task):
@@ -609,6 +839,7 @@ def t66y_success_proccesser(item, save_path, task):
         sql_update = "UPDATE t66y SET is_download=1 WHERE id=?"
         params_update = (id,)
         sqlite.execute_sql(sql_update, params_update)
+    mark_submission_completed(magnet)
         
     init.logger.info(f"{title} 离线下载成功！")
     
@@ -654,6 +885,9 @@ def javbus_offline():
         
         # 分批处理
         offline_groups = create_offline_group_by_save_path(results)
+        if offline_groups is None:
+            init.logger.warn("离线配额不足，跳过新任务提交")
+            return
         if offline_groups:
             for save_path, batches in offline_groups.items():
                 # 按年月分类存储
@@ -690,9 +924,7 @@ def javbus_offline():
                     total_success += 1
                     images.append(image_path)
                 else:
-                    init.logger.warn(f"{item['title']} 离线下载失败或未完成。")
-                    # 删除离线失败的文件
-                    init.openapi_115.del_offline_task(task['info_hash'])
+                    init.logger.warn(f"{item['title']} 尚未完成，保留运行中的115任务")
                 break
     
     # 等待消息队列处理完成
@@ -715,8 +947,7 @@ def javbus_offline():
     # 删除本地临时文件
     del_images(images)
         
-    # 清空已完成的离线任务
-    init.openapi_115.clear_cloud_task()
+    cleanup_terminal_offline_tasks()
 
 
 def javbus_success_proccesser(item, save_path, task):
@@ -730,6 +961,7 @@ def javbus_success_proccesser(item, save_path, task):
         sql_update = "UPDATE javbus SET is_download=1 WHERE id=?"
         params_update = (id,)
         sqlite.execute_sql(sql_update, params_update)
+    mark_submission_completed(item['magnet'])
         
     init.logger.info(f"{title} 离线下载成功！")
     

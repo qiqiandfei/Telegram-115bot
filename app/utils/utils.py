@@ -2,6 +2,7 @@
 import re
 import init
 from datetime import datetime, timedelta, date
+from math import ceil
 import yaml
 import os
 from urllib.parse import urlparse, parse_qs
@@ -121,3 +122,26 @@ def clean_magnet(magnet_link):
     except:
         pass
     return magnet_link
+
+def check_quota(task_num):
+    """
+    检查当前任务数是否超过配额
+    :param task_num: 当前任务数
+    :return: 允许下载的任务
+    """
+    # 判断配额保护是否启用
+    if not init.bot_config.get('offline_protection', {'enable': False}).get('enable', False):
+        return task_num
+    quota = init.openapi_115.get_quota_info()  # 假设 openapi_115 对象有 get_quota 方法
+    protect_num = ceil(init.bot_config.get('offline_protection').get('reserve_quota', 10) * quota['count'] / 100)
+    # 先判断当前额度是否够用
+    if quota['count'] - quota['used'] <= protect_num:
+        return 0
+    if quota['count'] - quota['used'] - task_num <= protect_num:
+        max_allow = int(quota['count'] - quota['used'] - protect_num)
+        if max_allow >= task_num:
+            return task_num
+        else:
+            return max_allow
+    else:
+        return task_num

@@ -20,6 +20,7 @@ from telegram.warnings import PTBUserWarning
 from app.utils.sqlitelib import *
 from concurrent.futures import ThreadPoolExecutor
 from app.core.open_115 import RenameFailedError
+from app.utils.save_path_policy import should_use_previous_save_path
 
 filterwarnings(action="ignore", message=r".*CallbackQueryHandler", category=PTBUserWarning)
 
@@ -54,6 +55,14 @@ async def start_d_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return ConversationHandler.END
     # 保存下载类型到context.user_data
     context.user_data["dl_url_type"] = dl_url_type
+    last_save_path = getattr(init, "bot_session", {}).get("movie_last_save")
+    if should_use_previous_save_path(last_save_path):
+        await update.message.reply_text(
+            f"✅ 已为您添加到下载队列！\n保存路径: {last_save_path}\n请稍后~"
+        )
+        download_executor.submit(download_task, magnet_link, last_save_path, usr_id)
+        return ConversationHandler.END
+
     # 显示主分类（电影/剧集）
     keyboard = [
         [InlineKeyboardButton(f"📁 {category['display_name']}", callback_data=category['name'])] for category in
@@ -128,13 +137,12 @@ async def select_sub_category(update: Update, context: ContextTypes.DEFAULT_TYPE
     try:
         # 获取用户选择的路径
         selected_path = query.data
+        if selected_path == "cancel":
+            return await quit_conversation(update, context)
         # 保存最后一次选择路径
         if not hasattr(init, 'bot_session'):
             init.bot_session = {}
         init.bot_session['movie_last_save'] = selected_path
-        
-        if selected_path == "cancel":
-            return await quit_conversation(update, context)
         link = context.user_data["link"]
         selected_main_category = context.user_data["selected_main_category"]
         user_id = update.effective_user.id

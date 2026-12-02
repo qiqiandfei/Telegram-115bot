@@ -28,7 +28,7 @@ from app.handlers.rss_handler import register_rss_handlers
 
 
 def get_version(md_format=False):
-    version = "v3.4.6"
+    version = "v3.4.7"
     if md_format:
         return escape_markdown(version, version=2)
     return version
@@ -55,7 +55,7 @@ def get_help_info():
 • 根据配置自动生成 <code>.strm</code> 软链文件\n
 <u>重试列表：</u>
 • 输入 <code>"/rl"</code>
-• 查看当前重试列表，可根据需要选择是否清空\n
+• 支持分页查看、单条或本页处理，也可一次处理全部任务\n
 <u>AV下载：</u>
 • 输入 <code>"/av 番号"</code>
 • 支持批量下载，一行一个链接

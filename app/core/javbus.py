@@ -14,7 +14,7 @@ import re
 from app.core.offline_task_retry import javbus_offline
 from app.utils.sqlitelib import *
 from concurrent.futures import ThreadPoolExecutor
-from app.utils.utils import check_magnet, clean_magnet
+from app.utils.utils import check_magnet, clean_magnet, check_quota
 
 # 全局信号量，限制并发数为 5
 sem = asyncio.Semaphore(5)
@@ -193,6 +193,13 @@ async def save_items_to_db(items):
 
 def _batch_insert_sync(items):
     """同步的批量插入逻辑"""
+    max_allow = check_quota(len(items))
+    if max_allow <= 0:
+        init.logger.warn("当前离线配额不足，跳过入库")
+        return
+    if max_allow < len(items):
+        init.logger.warn(f"当前离线配额不足，只允许入库 {max_allow} 条记录")
+        items = items[:max_allow]
     # 实际的 SQL 插入逻辑，根据你的表结构调整
     # 这里使用上下文管理器，确保连接正确关闭
     insert_count = 0

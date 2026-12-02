@@ -1,5 +1,6 @@
 import requests
 from app.utils.sqlitelib import *
+from app.utils.utils import check_quota
 import datetime
 from bs4 import BeautifulSoup
 import init
@@ -135,6 +136,13 @@ def check_yesterday_exists():
 
 
 def save_av_daily_update2db(results):
+    max_allow = check_quota(len(results))
+    if max_allow <= 0:
+        init.logger.warn("当前离线配额不足，跳过入库")
+        return
+    if max_allow < len(results):
+        init.logger.warn(f"当前离线配额不足，只允许入库 {max_allow} 条记录")
+        results = results[:max_allow]
     with SqlLiteLib() as sqlite:
         for item in results:
             av_number = item['av_number']

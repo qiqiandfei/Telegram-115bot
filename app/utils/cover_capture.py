@@ -1,6 +1,9 @@
 # -*- coding: utf-8 -*-
 import os
 import sys
+import re
+from urllib.parse import quote, urljoin, urlparse
+
 current_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 parent_dir = os.path.dirname(current_dir)
 sys.path.append(parent_dir)
@@ -9,7 +12,6 @@ import requests
 from bs4 import BeautifulSoup
 import init
 import asyncio
-import time
 from typing import TypedDict
 from app.core.selenium_browser import SeleniumBrowser
 
@@ -78,57 +80,238 @@ def get_movie_cover_by_api(query: str, year: int | None = None) -> MovieInfo:
         return movie_info
 
 
-def get_av_cover(query):
-    title = f"[{query}]已下好，但源没抓到~"
-    cover_url = f"{init.IMAGE_PATH}/no_image.png"
-    
-    async def _async_get_av_cover():
-        nonlocal title, cover_url
-        browser = SeleniumBrowser("https://avmoo.website/cn")
-        
+JAVBUS_BASE_URL = "https://www.javbus.com"
+JAVDB_BASE_URL = "https://javdb.com"
+AV_COVER_REQUEST_TIMEOUT = 20
+
+
+def _normalize_av_code(value):
+    return re.sub(r"[^A-Z0-9]", "", str(value).upper())
+
+
+def _image_url(node):
+    image = node.find("img")
+    if image:
+        for attribute in ("data-src", "data-original", "data-lazy-src", "src"):
+            value = image.get(attribute, "").strip()
+            if value and not value.startswith("data:"):
+                return value
+
+    style = node.get("style", "")
+    match = re.search(r"url\(['\"]?([^)'\"\s]+)", style)
+    return match.group(1) if match else ""
+
+
+def _parse_search_result(html, base_url, query, item_selector, title_selector=None):
+    soup = BeautifulSoup(html, "html.parser")
+    expected_code = _normalize_av_code(query)
+
+    for item in soup.select(item_selector):
+        link = item if item.name == "a" else item.find("a", href=True)
+        if not link:
+            continue
+
+        image = link.find("img")
+        title_node = link.select_one(title_selector) if title_selector else None
+        candidates = [
+            image.get("title", "") if image else "",
+            image.get("alt", "") if image else "",
+            title_node.get_text(" ", strip=True) if title_node else "",
+            link.get_text(" ", strip=True),
+            link.get("href", ""),
+        ]
+        candidate_text = " ".join(candidates)
+        if expected_code not in _normalize_av_code(candidate_text):
+            continue
+
+        cover_url = _image_url(link)
+        if not cover_url:
+            continue
+
+        title = next(
+            (value.strip() for value in candidates[:3] if value and value.strip()),
+            f"[{query}]已下好，但标题未获取到",
+        )
+        return urljoin(base_url, link.get("href", "")), urljoin(base_url, cover_url), title
+
+    return None
+
+
+def _parse_javbus_search(html, base_url, query):
+    return _parse_search_result(
+        html, base_url, query, "a.movie-box", title_selector=".photo-info"
+    )
+
+
+def _parse_javdb_search(html, base_url, query):
+    soup = BeautifulSoup(html, "html.parser")
+    expected_code = _normalize_av_code(query)
+    for link in soup.select("a.box[href*='/v/'], .movie-list .item a[href*='/v/']"):
+        title_node = link.select_one(".video-title")
+        candidates = [
+            title_node.get_text(" ", strip=True) if title_node else "",
+            link.get_text(" ", strip=True),
+            link.get("href", ""),
+        ]
+        if expected_code not in _normalize_av_code(" ".join(candidates)):
+            continue
+
+        title = next((value.strip() for value in candidates if value.strip()), query)
+        return urljoin(base_url, link.get("href", "")), "", title
+    return None
+
+
+def _parse_javdb_detail(html, base_url, title):
+    soup = BeautifulSoup(html, "html.parser")
+    selectors = (
+        'meta[property="og:image"]',
+        ".column-video-cover img",
+        ".video-cover img",
+        ".cover img",
+    )
+    for selector in selectors:
+        for node in soup.select(selector):
+            cover_url = (
+                node.get("content", "")
+                if node.name == "meta"
+                else _image_url(node.parent)
+            )
+            if not cover_url or "noimage" in cover_url.lower():
+                continue
+            return urljoin(base_url, cover_url), title
+    return None
+
+
+def _is_blocked_javdb_page(html):
+    page_text = BeautifulSoup(html, "html.parser").get_text(" ", strip=True).lower()
+    blocked_markers = (
+        "access to this site is prohibited",
+        "本站禁止了你的網路所在國家的訪問",
+        "just a moment",
+        "verify you are human",
+    )
+    return any(marker in page_text for marker in blocked_markers)
+
+
+def _javbus_cover_url(image_url):
+    parsed = urlparse(image_url)
+    path = parsed.path
+    if "/pics/thumb/" not in path:
+        return image_url
+
+    filename = path.rsplit("/", 1)[-1]
+    stem, extension = os.path.splitext(filename)
+    return parsed._replace(
+        path=f"/pics/cover/{stem}_b{extension or '.jpg'}"
+    ).geturl()
+
+
+def _request_headers(referer=None):
+    headers = {
+        "User-Agent": init.USER_AGENT,
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    }
+    if referer:
+        headers["Referer"] = referer
+    return headers
+
+
+def _log(level, message):
+    logger = getattr(init, "logger", None)
+    if logger:
+        getattr(logger, level)(message)
+
+
+def _get_javbus_cover(query):
+    last_error = None
+    for path_template in ("/search/{query}?type=&parent=ce", "/uncensored/search/{query}?type=&parent=uc"):
+        search_url = (
+            f"{JAVBUS_BASE_URL}"
+            f"{path_template.format(query=quote(query, safe=''))}"
+        )
         try:
-            await browser.init_browser()
-            if not browser.driver:
-                return
+            response = requests.get(
+                search_url,
+                headers=_request_headers(JAVBUS_BASE_URL),
+                timeout=AV_COVER_REQUEST_TIMEOUT,
+            )
+            response.raise_for_status()
+            result = _parse_javbus_search(response.text, JAVBUS_BASE_URL, query)
+            if not result:
+                continue
 
-            search_url = f"https://avmoo.website/cn/search/{query}"
-            await browser.goto(search_url)
-            html = await browser.get_page_source()
-            soup = BeautifulSoup(html, 'html.parser')
-            # 找到class为"item"的div
-            item_div = soup.find('div', class_='item')
-            if not item_div:
-                return
-            # 在item_div中找到a标签，class为"movie-box"
-            movie_link = item_div.find('a', class_='movie-box')
-            if not movie_link:
-                return
-            link = movie_link['href']  # 获取href属性
-            if link and link.startswith('//'):
-                link = f"https:{link}"
-            img_tag = movie_link.find('img')
-            if img_tag:
-                title = img_tag['title']
-            
-            await browser.goto(link)
-            html = await browser.get_page_source()
-            soup = BeautifulSoup(html, 'html.parser')
-            screencap_div = soup.find('div', class_='screencap')
-            if screencap_div:
-                big_image_link = screencap_div.find('a', class_='bigImage')
-                if big_image_link:
-                    cover_url = big_image_link['href'] 
-        except Exception as e:
-            init.logger.error(f"获取AV封面内部错误: {e}")
-        finally:
-            await browser.close()
+            _, thumbnail_url, title = result
+            return _javbus_cover_url(thumbnail_url), title
+        except Exception as error:
+            last_error = error
+            _log("warning", f"JavBus封面搜索失败 ({search_url}): {error}")
+    if last_error:
+        raise last_error
+    raise LookupError(f"JavBus未找到番号: {query}")
 
+
+async def _get_javdb_cover_async(query):
+    search_url = f"{JAVDB_BASE_URL}/search?q={quote(query, safe='')}&f=all"
+    browser = SeleniumBrowser()
     try:
-        asyncio.run(_async_get_av_cover())
-    except Exception as e:
-        init.logger.error(f"获取AV封面失败: {e}")
-        
-    return cover_url, title
+        await browser.init_browser()
+        if not browser.driver:
+            raise RuntimeError("浏览器初始化失败")
+        await browser.goto(search_url)
+        await browser.pass_cloudflare_check()
+        html = await browser.get_page_source()
+        if _is_blocked_javdb_page(html):
+            current_url = await browser.get_current_url()
+            raise RuntimeError(f"JavDB页面被地区或验证机制拦截: {current_url}")
+        result = _parse_javdb_search(html, JAVDB_BASE_URL, query)
+        if not result:
+            current_url = await browser.get_current_url()
+            raise LookupError(f"JavDB未返回匹配结果: {current_url}")
+        detail_url, _, title = result
+        await browser.goto(detail_url)
+        await browser.pass_cloudflare_check()
+        detail_html = await browser.get_page_source()
+        if _is_blocked_javdb_page(detail_html):
+            current_url = await browser.get_current_url()
+            raise RuntimeError(f"JavDB详情页被地区或验证机制拦截: {current_url}")
+        detail_result = _parse_javdb_detail(detail_html, JAVDB_BASE_URL, title)
+        if not detail_result:
+            raise LookupError(f"JavDB详情页未找到有效封面: {detail_url}")
+        return detail_result
+    except Exception as error:
+        _log("warning", f"JavDB封面搜索失败 ({search_url}): {error}")
+        raise
+    finally:
+        await browser.close()
+
+
+def _get_javdb_cover(query):
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(_get_javdb_cover_async(query))
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        return executor.submit(lambda: asyncio.run(_get_javdb_cover_async(query))).result()
+
+
+def get_av_cover(query):
+    default_title = f"[{query}]已下好，但源没抓到~"
+    default_cover = f"{init.IMAGE_PATH}/no_image.png"
+
+    for provider, fetcher in (("JavBus", _get_javbus_cover), ("JavDB", _get_javdb_cover)):
+        try:
+            _log("info", f"正在从{provider}搜索AV封面: {query}")
+            cover_url, title = fetcher(query)
+            if cover_url:
+                _log("info", f"从{provider}获取AV封面成功: {query}")
+                return cover_url, title or default_title
+        except Exception as error:
+            _log("warning", f"从{provider}获取AV封面失败: {error}")
+
+    return default_cover, default_title
 
 def is_av_exist(div_list):
     """

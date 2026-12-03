@@ -8,6 +8,11 @@ from pathlib import Path
 from datetime import datetime, timedelta
 from app.utils.sqlitelib import *
 from app.utils.message_queue import add_task_to_queue
+from app.utils.offline_task import (
+    find_offline_task,
+    is_offline_task_completed,
+    offline_task_key,
+)
 from app.utils.utils import check_quota
 from telegram.helpers import escape_markdown
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
@@ -30,10 +35,12 @@ def _offline_policy():
 
 
 def _task_by_url(tasks):
+    if not isinstance(tasks, (list, tuple)):
+        return {}
     return {
-        task.get('url'): task
-        for task in (tasks or [])
-        if task.get('url')
+        offline_task_key(task.get('url')): task
+        for task in tasks
+        if isinstance(task, dict) and task.get('url')
     }
 
 
@@ -113,7 +120,7 @@ def _filter_pending_offline_items(items):
         if not magnet:
             continue
 
-        active_task = active_by_url.get(magnet)
+        active_task = active_by_url.get(offline_task_key(magnet))
         tracked_task = tracked.get(magnet, {})
         next_retry_at = _parse_db_time(tracked_task.get('next_retry_at'))
         if int(tracked_task.get('needs_manual') or 0) == -1:
@@ -146,11 +153,7 @@ def _filter_pending_offline_items(items):
             pending.append(item)
             continue
 
-        completed = (
-            active_task.get('status') == 2
-            and active_task.get('percentDone') == 100
-        )
-        if completed:
+        if is_offline_task_completed(active_task):
             init.logger.info(f"任务[{active_task.get('name', magnet)}]已完成，等待本轮收尾处理")
             continue
 
@@ -364,18 +367,22 @@ def sehua_offline():
         elif section_name == '高清中文字幕':
             hd_subtitle_count += 1
         save_path = add_year_month_to_path(init.bot_config.get('sehua_spider', {}).get('sort_by_year_month', False), item['save_path'])
-        for task in offline_task_status:
-            if task['url'] == magnet:
-                if task['status'] == 2 and task['percentDone'] == 100:
-                    sehua_success_proccesser(item, save_path, task, success_counters)
-                    images.append(item['image_path'])
-                    if section_name == '国产原创':
-                        success_task.append({"task": task, "save_path": save_path, "image_path": item['image_path']})
-                    else:
-                        success_task.append({"task": task, "save_path": save_path})
+        task = find_offline_task(offline_task_status, magnet)
+        if task:
+            if is_offline_task_completed(task):
+                sehua_success_proccesser(item, save_path, task, success_counters)
+                images.append(item['image_path'])
+                if section_name == '国产原创':
+                    success_task.append({"task": task, "save_path": save_path, "image_path": item['image_path']})
                 else:
-                    init.logger.warn(f"{item['title']} 尚未完成，保留运行中的115任务")
-                break
+                    success_task.append({"task": task, "save_path": save_path})
+            else:
+                init.logger.warn(
+                    f"{item['title']} 尚未完成，保留运行中的115任务 "
+                    f"(status={task.get('status')!r}, percentDone={task.get('percentDone')!r})"
+                )
+        else:
+            init.logger.warn(f"{item['title']} 未在115离线任务列表中找到")
     # 等待消息队列处理完成，避免在消息发送期间删除图片文件
     wait_for_message_queue_completion("涩花")
 
@@ -559,15 +566,19 @@ def av_daily_offline():
     success_task = []
     # 检查离线下载状态     
     for item in update_list:
-        for task in offline_task_status:
-            if task['url'] == item['magnet']:
-                if task['status'] == 2 and task['percentDone'] == 100:
-                    av_daily_success_proccesser(item, task, save_path)
-                    success_task.append({"task": task, "save_path": save_path})
-                    item['success'] = True
-                else:
-                    init.logger.warn(f"{item['av_number']} 尚未完成，保留运行中的115任务")
-                break
+        task = find_offline_task(offline_task_status, item['magnet'])
+        if task:
+            if is_offline_task_completed(task):
+                av_daily_success_proccesser(item, task, save_path)
+                success_task.append({"task": task, "save_path": save_path})
+                item['success'] = True
+            else:
+                init.logger.warn(
+                    f"{item['av_number']} 尚未完成，保留运行中的115任务 "
+                    f"(status={task.get('status')!r}, percentDone={task.get('percentDone')!r})"
+                )
+        else:
+            init.logger.warn(f"{item['av_number']} 未在115离线任务列表中找到")
             
     # 等待消息队列处理完成，避免在消息发送期间进行清理操作
     wait_for_message_queue_completion("AV日更")
@@ -785,15 +796,19 @@ def t66y_offline():
         save_path = add_year_month_to_path(init.bot_config.get('rsshub', {}).get('t66y', {}).get('sort_by_year_month', False), item['save_path'])
         section_name = item.get('section_name', '未知板块')
         
-        for task in offline_task_status:
-            if task['url'] == magnet:
-                if task['status'] == 2 and task['percentDone'] == 100:
-                    t66y_success_proccesser(item, save_path, task)
-                    success_task.append({"task": task, "save_path": save_path})
-                    section_stats[section_name]['success'] += 1
-                else:
-                    init.logger.warn(f"{item['title']} 尚未完成，保留运行中的115任务")
-                break
+        task = find_offline_task(offline_task_status, magnet)
+        if task:
+            if is_offline_task_completed(task):
+                t66y_success_proccesser(item, save_path, task)
+                success_task.append({"task": task, "save_path": save_path})
+                section_stats[section_name]['success'] += 1
+            else:
+                init.logger.warn(
+                    f"{item['title']} 尚未完成，保留运行中的115任务 "
+                    f"(status={task.get('status')!r}, percentDone={task.get('percentDone')!r})"
+                )
+        else:
+            init.logger.warn(f"{item['title']} 未在115离线任务列表中找到")
     
     # 等待消息队列处理完成
     wait_for_message_queue_completion("t66y")
@@ -916,16 +931,20 @@ def javbus_offline():
         save_path = add_year_month_to_path(init.bot_config.get('rsshub', {}).get('javbus', {}).get('sort_by_year_month', False), item['save_path'])
         image_path = item['poster_url']
         
-        for task in offline_task_status:
-            if task['url'] == magnet:
-                if task['status'] == 2 and task['percentDone'] == 100:
-                    javbus_success_proccesser(item, save_path, task)
-                    success_task.append({"task": task, "save_path": save_path})
-                    total_success += 1
-                    images.append(image_path)
-                else:
-                    init.logger.warn(f"{item['title']} 尚未完成，保留运行中的115任务")
-                break
+        task = find_offline_task(offline_task_status, magnet)
+        if task:
+            if is_offline_task_completed(task):
+                javbus_success_proccesser(item, save_path, task)
+                success_task.append({"task": task, "save_path": save_path})
+                total_success += 1
+                images.append(image_path)
+            else:
+                init.logger.warn(
+                    f"{item['title']} 尚未完成，保留运行中的115任务 "
+                    f"(status={task.get('status')!r}, percentDone={task.get('percentDone')!r})"
+                )
+        else:
+            init.logger.warn(f"{item['title']} 未在115离线任务列表中找到")
     
     # 等待消息队列处理完成
     wait_for_message_queue_completion("JavBus")

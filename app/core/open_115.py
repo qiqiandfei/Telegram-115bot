@@ -649,11 +649,12 @@ class OpenAPI_115:
             batch_size: 每批删除的文件数量，默认100
         """
         if not fid_list:
-            return
+            return True
             
         # 去重
         fid_list = list(set(fid_list))
         total_files = len(fid_list)
+        all_succeeded = True
         init.logger.info(f"准备分批删除 {total_files} 个文件，每批 {batch_size} 个")
         
         # 分批处理
@@ -681,12 +682,14 @@ class OpenAPI_115:
                         time.sleep(sleep_time)
                     else:
                         init.logger.error(f"第 {batch_num} 批删除在 {max_retries} 次尝试后最终失败: {result}")
+                        all_succeeded = False
             
             # 批次间添加短暂延迟，避免请求过快
             if i + batch_size < total_files:
                 time.sleep(2)
         # 等待服务器处理删除请求
         time.sleep(10)
+        return all_succeeded
         
     @handle_token_expiry
     def delete_single_file(self, path):
@@ -1051,9 +1054,19 @@ class OpenAPI_115:
     def get_files_from_dir(self, path, file_type=4):
         """获取指定目录下的所有文件"""
         video_list = []
-        file_info = self.get_file_info(path)
+        file_info = None
+        for attempt in range(5):
+            file_info = self.get_file_info(path)
+            if file_info:
+                break
+            if attempt < 4:
+                init.logger.info(
+                    f"目录[{path}]暂时不可见，等待115同步后重试 "
+                    f"({attempt + 1}/4)"
+                )
+                time.sleep(1)
         if not file_info:
-            init.logger.warn(f"获取目录信息失败: {file_info}")
+            init.logger.warn(f"获取目录信息失败，无法读取文件列表: {path}")
             return video_list
         
         # 文件类型；1.文档；2.图片；3.音乐；4.视频；5.压缩；6.应用；7.书籍
@@ -1159,7 +1172,9 @@ class OpenAPI_115:
                 init.logger.info(f"[{file['fn']}]已添加到清理列表")
         
         if fid_list:
-            self._batch_delete_files(fid_list)
+            if not self._batch_delete_files(fid_list):
+                init.logger.error(f"目录ID[{file_id}]垃圾文件删除失败")
+                return False
             
             
     def auto_clean_by_id(self, file_id):
@@ -1197,18 +1212,31 @@ class OpenAPI_115:
                 init.logger.info(f"[{file['fn']}]已添加到清理列表")
         
         if fid_list:
-            self._batch_delete_files(fid_list)
+            if not self._batch_delete_files(fid_list):
+                init.logger.error(f"[{path}]垃圾文件删除失败")
+                return False
             
     
     def auto_clean_all(self, path, clean_empty_dir=False):
-         # 开关关闭直接返回
+        # 开关关闭直接返回
         if str(init.bot_config['clean_policy']['switch']).lower() == "off":
-            return
-        
-        file_info = self.get_file_info(path)
+            return True
+
+        file_info = None
+        for attempt in range(5):
+            file_info = self.get_file_info(path)
+            if file_info:
+                break
+            if attempt < 4:
+                init.logger.info(
+                    f"目录[{path}]暂时不可见，等待115同步后重试 "
+                    f"({attempt + 1}/4)"
+                )
+                time.sleep(1)
+
         if not file_info:
-            init.logger.warn(f"获取目录信息失败: {file_info}")
-            return
+            init.logger.warn(f"获取目录信息失败，已放弃清理: {path}")
+            return False
 
         # 换算字节大小
         byte_size = 0
@@ -1225,7 +1253,7 @@ class OpenAPI_115:
         junk_file_list = self.find_all_junk_files(file_info['file_id'], 0, byte_size)
         if not junk_file_list:
             init.logger.info(f"[{path}]下没有找到需要清理的垃圾文件！")
-            return
+            return True
                 
         fid_list = []
         pid_list = []
@@ -1236,20 +1264,25 @@ class OpenAPI_115:
                 pid_list.append(file['pid'])
         
         if fid_list:
-            self._batch_delete_files(fid_list)
+            if not self._batch_delete_files(fid_list):
+                init.logger.error(f"[{path}]垃圾文件删除失败")
+                return False
         
         # 清理空目录
         if clean_empty_dir:
             empty_dir_list = self.find_all_empty_dirs(pid_list)
             if not empty_dir_list:
                 init.logger.info(f"[{path}]下没有找到需要清理的空目录！")
-                return
+                return True
             fid_list = []
             for dir_id in empty_dir_list:
                 fid_list.append(dir_id)
                 init.logger.info(f"[{dir_id}]已添加到清理列表")
             if fid_list:
-                self._batch_delete_files(fid_list)
+                if not self._batch_delete_files(fid_list):
+                    init.logger.error(f"[{path}]空目录删除失败")
+                    return False
+        return True
 
     def find_all_junk_files(self, cid, offset, byte_size, file_list=None, limit=1150):
         """

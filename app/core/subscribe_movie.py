@@ -210,16 +210,22 @@ def download_from_link(download_url, movie_name, save_path):
             if download_success:
                 init.logger.info(f"✅ [{resource_name}]离线下载完成")
                 time.sleep(1)
-                if init.openapi_115.is_directory(f"{save_path}/{resource_name}"):
+                original_path = f"{save_path}/{resource_name}"
+                if init.openapi_115.is_directory(original_path):
                     # 清除垃圾文件
-                    init.openapi_115.auto_clean_all(f"{save_path}/{resource_name}")
+                    if not init.openapi_115.auto_clean_all(original_path):
+                        init.logger.warn(f"下载已完成，但垃圾清理失败: {original_path}")
                     # 重名名资源
-                    init.openapi_115.rename(f"{save_path}/{resource_name}", movie_name)
+                    if not init.openapi_115.rename(original_path, movie_name):
+                        init.logger.error(
+                            f"订阅影片重命名失败: {original_path} -> {movie_name}"
+                        )
+                        return False
                 else:
                     # 创建文件夹
                     init.openapi_115.create_dir_for_file(f"{save_path}", movie_name)
                     # 移动文件到电影文件夹
-                    init.openapi_115.move_file(f"{save_path}/{resource_name}", f"{save_path}/{movie_name}")
+                    init.openapi_115.move_file(original_path, f"{save_path}/{movie_name}")
 
                 # 读取目录下所有文件
                 file_list = init.openapi_115.get_files_from_dir(f"{save_path}/{movie_name}")

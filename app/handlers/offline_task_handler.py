@@ -10,8 +10,8 @@ import hashlib
 from warnings import filterwarnings
 from telegram.warnings import PTBUserWarning
 from telegram.error import TelegramError
-from app.core.open_115 import RenameFailedError
 from app.utils.cover_capture import get_movie_cover_by_api
+from app.utils.offline_task import find_offline_task, is_offline_task_completed
 
 filterwarnings(action="ignore", message=r".*CallbackQueryHandler", category=PTBUserWarning)
 
@@ -70,15 +70,21 @@ def try_to_offline2115_again():
         title = failed_task['title']
         save_path = failed_task['save_path']
         retry_count = failed_task['retry_count']
-        for task in offline_task_status:
-            if task['url'] == link:
-                if task['status'] == 2 and task['percentDone'] == 100:
+        task = find_offline_task(offline_task_status, link)
+        if task:
+                if is_offline_task_completed(task):
                     resource_name = task['name']
                     init.logger.info(f"重试任务 {title} 下载完成！")
                     # 处理下载成功后的清理和重命名准备
                     if init.openapi_115.is_directory(f"{save_path}/{resource_name}"):
                         # 清除垃圾文件
-                        init.openapi_115.auto_clean_all(f"{save_path}/{resource_name}")
+                        if not init.openapi_115.auto_clean_all(
+                            f"{save_path}/{resource_name}"
+                        ):
+                            init.logger.warn(
+                                f"重试任务 {title} 垃圾清理失败: "
+                                f"{save_path}/{resource_name}"
+                            )
                         old_name = f"{save_path}/{resource_name}"
                     else:
                         init.openapi_115.create_dir_for_file(f"{save_path}", "temp")
@@ -87,11 +93,10 @@ def try_to_offline2115_again():
                         old_name = f"{save_path}/temp"
                     
                     # 执行重命名
-                    try:
-                        init.openapi_115.rename(old_name, title)
-                    except RenameFailedError as e:
-                        init.openapi_115.delete_single_file(old_name)
-                        init.logger.error(f"重命名失败: {e}")
+                    if not init.openapi_115.rename(old_name, title):
+                        init.logger.error(
+                            f"重试任务 {title} 重命名失败，保留原目录: {old_name}"
+                        )
                         continue
                     new_final_path = f"{save_path}/{title}"
                     file_list = init.openapi_115.get_files_from_dir(new_final_path)
@@ -149,7 +154,8 @@ def try_to_offline2115_again():
                     init.logger.warn(f"重试任务 {title} 尚未完成，保留115任务并增加重试计数")
                     # 更新重试次数
                     update_retry_time(task_id)
-                break
+        else:
+            init.logger.warn(f"重试任务 {title} 未在115离线任务列表中找到")
     from app.core.offline_task_retry import (
         cleanup_terminal_offline_tasks,
         notify_manual_intervention,

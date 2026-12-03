@@ -521,9 +521,18 @@ async def handle_manual_rename(update: Update, context: ContextTypes.DEFAULT_TYP
             context.user_data.pop("rename_data", None)
             return
 
-        
+        # 手动重命名前再次清理原目录，避免用户确认前目录内容发生变化
+        if init.openapi_115.is_directory(final_path):
+            if not init.openapi_115.auto_clean_all(final_path):
+                init.logger.warn(f"重命名前垃圾清理失败: {final_path}")
+
         # 执行重命名
-        init.openapi_115.rename(final_path, new_resource_name)
+        if not init.openapi_115.rename(final_path, new_resource_name):
+            await context.bot.send_message(
+                chat_id=update.effective_chat.id,
+                text="❌ 目录重命名失败，原目录已保留，请稍后重试！"
+            )
+            return
         
         # 构建新的路径
         new_final_path = f"{selected_path}/{new_resource_name}"

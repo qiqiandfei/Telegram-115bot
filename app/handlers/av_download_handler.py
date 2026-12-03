@@ -10,6 +10,8 @@ from app.utils.message_queue import add_task_to_queue
 import re
 from concurrent.futures import ThreadPoolExecutor
 from app.utils.cover_capture import get_av_cover
+from app.utils.offline_task import find_offline_task, is_offline_task_completed
+from app.core.open_115 import RenameFailedError
 from telegram.helpers import escape_markdown
 from app.utils.save_path_policy import should_use_previous_save_path
 
@@ -297,14 +299,17 @@ def download_task(av_result, av_number, save_path, user_id):
             
             if download_success:
                 init.logger.info(f"✅ {av_number} 离线下载成功！")
-                
+
+                original_path = f"{save_path}/{resource_name}"
+                if not init.openapi_115.auto_clean_all(original_path):
+                    init.logger.warn(f"下载已完成，但垃圾清理失败: {original_path}")
+
                 # 按照AV番号重命名
                 if resource_name != av_number.upper():
-                    old_name = f"{save_path}/{resource_name}"
-                    init.openapi_115.rename(old_name, av_number.upper())
-                
-                # 删除垃圾
-                init.openapi_115.auto_clean_all(f"{save_path}/{av_number.upper()}")
+                    if not init.openapi_115.rename(original_path, av_number.upper()):
+                        raise RenameFailedError(
+                            f"重命名失败: {original_path} -> {av_number.upper()}"
+                        )
                 
                 # 提取封面
                 cover_url, title = get_av_cover(av_number.upper())
@@ -409,14 +414,17 @@ def batch_download_task(magnet_links, save_path, user_id):
     success_list = []
     offline_task_status = init.openapi_115.get_offline_tasks()
     for link in valid_links:
-        for task in offline_task_status:
-            if task['url'] == link:
-                if task['status'] == 2 and task['percentDone'] == 100:
-                    success_count += 1
-                    success_list.append(task['info_hash'])
-                else:
-                    init.logger.warn(f"[{task['name']}] 尚未完成，保留运行中的115任务")
-                break
+        task = find_offline_task(offline_task_status, link)
+        if task and is_offline_task_completed(task):
+            success_count += 1
+            success_list.append(task['info_hash'])
+        elif task:
+            init.logger.warn(
+                f"[{task['name']}] 尚未完成，保留运行中的115任务 "
+                f"(status={task.get('status')!r}, percentDone={task.get('percentDone')!r})"
+            )
+        else:
+            init.logger.warn("任务未在115离线任务列表中找到")
     message = f"✅ 批量离线任务完成！\n离线成功: {success_count}/{len(valid_links)}\n保存目录: {save_path}"
     
     add_task_to_queue(user_id, f"{init.IMAGE_PATH}/male022.png", message)

@@ -23,6 +23,7 @@ var/
 # Virtual Environment
 .venv/
 ENV/
+downloaded_files/
 
 # IDE
 .idea/

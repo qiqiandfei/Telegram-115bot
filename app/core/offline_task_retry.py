@@ -332,9 +332,10 @@ def sehua_offline():
                         task_count = len(batch_tasks.split('\n')) 
                         offline2115(batch_tasks, task_count, save_path)
             else:
-                init.logger.warn("涩花离线任务未执行，可能是115离线配额不足，请检查115账号状态！")
-                add_task_to_queue(init.bot_config['allowed_user'], f"{init.IMAGE_PATH}/male023.png", "涩花离线任务未执行，可能是115离线配额不足，请检查115账号状态！")
-                return
+                init.logger.info(
+                    f"[涩花][{section_name}]板块没有可新提交的离线任务"
+                )
+                continue
 
     # 等待离线完成
     time.sleep(300)
@@ -554,8 +555,7 @@ def av_daily_offline():
             # 离线到115
             offline2115(offline_tasks, len(update_list), save_path)
     else:
-        init.logger.warn("AV日更离线任务未执行，可能是115离线配额不足，请检查115账号状态！")
-        add_task_to_queue(init.bot_config['allowed_user'], f"{init.IMAGE_PATH}/male023.png", "AV日更离线任务未执行，可能是115离线配额不足，请检查115账号状态！")
+        init.logger.info("AV日更没有可新提交的离线任务")
         return
     
     # 等待离线完成
@@ -665,6 +665,8 @@ def _batch_offline_magnets(magnets):
 
 def create_offline_url(res_list):
     res_list = _filter_pending_offline_items(res_list)
+    if not res_list:
+        return []
     allow_download = check_quota(len(res_list))
     if allow_download == 0:
         if res_list:
@@ -689,6 +691,8 @@ def create_offline_group_by_save_path(res_list):
     根据保存路径分组离线任务，每个路径下的任务不超过100个
     """
     res_list = _filter_pending_offline_items(res_list)
+    if not res_list:
+        return {}
     allow_download = check_quota(len(res_list))
     if allow_download == 0:
         if res_list:
@@ -770,8 +774,7 @@ def t66y_offline():
                     task_count = len(batch_tasks.split('\n'))
                     offline2115(batch_tasks, task_count, save_path)
         else:
-            init.logger.warn("t66y离线任务未执行，可能是115离线配额不足，请检查115账号状态！")
-            add_task_to_queue(init.bot_config['allowed_user'], f"{init.IMAGE_PATH}/male023.png", "t66y离线任务未执行，可能是115离线配额不足，请检查115账号状态！")
+            init.logger.info("t66y没有可新提交的离线任务")
             return
 
     # 等待离线完成
@@ -913,8 +916,7 @@ def javbus_offline():
                     task_count = len(batch_tasks.split('\n'))
                     offline2115(batch_tasks, task_count, save_path)
         else:
-            init.logger.warn("JavBus离线任务未执行，可能是115离线配额不足，请检查115账号状态！")
-            add_task_to_queue(init.bot_config['allowed_user'], f"{init.IMAGE_PATH}/male023.png", "JavBus离线任务未执行，可能是115离线配额不足，请检查115账号状态！")
+            init.logger.info("JavBus没有可新提交的离线任务")
             return
 
     # 等待离线完成

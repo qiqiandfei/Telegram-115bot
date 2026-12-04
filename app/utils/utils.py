@@ -129,19 +129,30 @@ def check_quota(task_num):
     :param task_num: 当前任务数
     :return: 允许下载的任务
     """
-    # 判断配额保护是否启用
+    task_num = max(0, int(task_num))
+    if task_num == 0:
+        return 0
+
     if not init.bot_config.get('offline_protection', {'enable': False}).get('enable', False):
         return task_num
-    quota = init.openapi_115.get_quota_info()  # 假设 openapi_115 对象有 get_quota 方法
-    protect_num = ceil(init.bot_config.get('offline_protection').get('reserve_quota', 10) * quota['count'] / 100)
-    # 先判断当前额度是否够用
-    if quota['count'] - quota['used'] <= protect_num:
+
+    quota = init.openapi_115.get_quota_info()
+    if not quota:
+        init.logger.error("获取115离线配额失败，已阻止自动提交新任务")
         return 0
-    if quota['count'] - quota['used'] - task_num <= protect_num:
-        max_allow = int(quota['count'] - quota['used'] - protect_num)
-        if max_allow >= task_num:
-            return task_num
-        else:
-            return max_allow
-    else:
-        return task_num
+
+    try:
+        total = max(0, int(quota['count']))
+        used = max(0, int(quota['used']))
+        reserve_percent = float(
+            init.bot_config.get('offline_protection', {}).get('reserve_quota', 10)
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        init.logger.error(f"115离线配额数据无效，已阻止自动提交新任务: {quota!r}; {exc}")
+        return 0
+
+    reserve_percent = min(100.0, max(0.0, reserve_percent))
+    protect_num = ceil(total * reserve_percent / 100)
+    remaining = max(0, total - used)
+    available = max(0, remaining - protect_num)
+    return min(task_num, available)

@@ -1,0 +1,47 @@
+FROM node:20-alpine AS web-builder
+WORKDIR /web
+COPY web/package*.json ./
+RUN npm ci
+COPY web/ ./
+RUN npm run build
+
+FROM python:3.12-slim
+LABEL authors="qiqiandfei"
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    wget \
+    gnupg \
+    unzip \
+    libasound2 \
+    libgbm1 \
+    libnss3 \
+    fonts-liberation \
+    fonts-noto-cjk \
+    && \
+    if [ "$(dpkg --print-architecture)" = "amd64" ]; then \
+        wget -q -O - https://dl-ssl.google.com/linux/linux_signing_key.pub | gpg --dearmor -o /usr/share/keyrings/google-chrome.gpg && \
+        echo "deb [arch=amd64 signed-by=/usr/share/keyrings.google-chrome.gpg] http://dl.google.com/linux/chrome/deb/ stable main" > /etc/apt/sources.list.d/google-chrome.list && \
+        apt-get update && apt-get install -y google-chrome-stable; \
+    else \
+        apt-get update && apt-get install -y chromium chromium-driver; \
+    fi \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY requirements.txt /app/
+RUN pip install --upgrade pip --no-cache-dir && \
+    pip install -r requirements.txt --no-cache-dir && \
+    if [ "$(dpkg --print-architecture)" = "amd64" ]; then seleniumbase install chromedriver; fi
+
+ADD ./app .
+COPY --from=web-builder /web/dist /app/web/dist
+
+ENV PYTHONPATH="/app:/app/utils:/app/core:/app/handlers:/app/.." \
+    WEB_DIST_DIR="/app/web/dist"
+
+CMD ["python", "115bot.py"]

@@ -381,9 +381,11 @@ async def parse_topic(section_name, html, url, date):
         img_tag = postmessage.find('img', {'zoomfile': True})
         result['post_url'] = img_tag['zoomfile'] if img_tag else None
         
-        # 下载图片到本地保存到tmp
+        # 下载图片到本地缓存；完成任务会删除，失败/人工任务保留供 Web 展示
         if result['post_url']:
-            success, local_path = await download_image(result['post_url'], f"{init.TEMP}/sehua")
+            success, local_path = await download_image(
+                result['post_url'], f"{init.POSTER_CACHE}/sehua"
+            )
             if success:
                 init.logger.debug(f"图片已下载到: {local_path}")
                 result['image_path'] = local_path

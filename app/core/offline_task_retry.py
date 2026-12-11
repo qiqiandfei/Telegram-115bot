@@ -5,7 +5,7 @@ import os
 import asyncio
 import shutil
 from pathlib import Path
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from app.utils.sqlitelib import *
 from app.utils.message_queue import add_task_to_queue
 from app.utils.offline_task import (
@@ -48,9 +48,24 @@ def _parse_db_time(value):
     if not value:
         return None
     try:
-        return datetime.fromisoformat(value)
+        parsed = datetime.fromisoformat(value)
+        if parsed.tzinfo is not None:
+            return parsed.astimezone(timezone.utc).replace(tzinfo=None)
+        return parsed
     except (TypeError, ValueError):
         return None
+
+
+def _clear_expired_retry_cooldowns():
+    with SqlLiteLib() as sqlite:
+        sqlite.execute_sql(
+            """
+            UPDATE offline_submission
+            SET next_retry_at = NULL
+            WHERE next_retry_at IS NOT NULL
+              AND next_retry_at <= datetime('now')
+            """
+        )
 
 
 def _remember_active_tasks(active_tasks):
@@ -60,15 +75,39 @@ def _remember_active_tasks(active_tasks):
         for task in active_tasks:
             sqlite.execute_sql(
                 """
-                INSERT INTO offline_submission
-                    (magnet, info_hash, first_seen_at, last_seen_at, last_status)
-                VALUES (?, ?, datetime('now'), datetime('now'), ?)
-                ON CONFLICT(magnet) DO UPDATE SET
-                    info_hash = COALESCE(excluded.info_hash, offline_submission.info_hash),
-                    last_seen_at = excluded.last_seen_at,
-                    last_status = excluded.last_status
+                UPDATE offline_submission
+                SET title = COALESCE(NULLIF(title, ''), ?),
+                    info_hash = COALESCE(?, info_hash),
+                    last_seen_at = datetime('now'),
+                    last_status = ?
+                WHERE magnet = ?
                 """,
-                (task['url'], task.get('info_hash'), task.get('status')),
+                (
+                    task.get('name') or task.get('title'),
+                    task.get('info_hash'),
+                    task.get('status'),
+                    task['url'],
+                ),
+            )
+
+
+def _remember_submission_metadata(items):
+    with SqlLiteLib() as sqlite:
+        for item in items:
+            magnet = item.get("magnet")
+            if not magnet:
+                continue
+            sqlite.execute_sql(
+                """
+                INSERT INTO offline_submission
+                    (magnet, title, save_path, first_seen_at, last_seen_at)
+                VALUES (?, ?, ?, datetime('now'), datetime('now'))
+                ON CONFLICT(magnet) DO UPDATE SET
+                    title = COALESCE(NULLIF(offline_submission.title, ''), excluded.title),
+                    save_path = COALESCE(NULLIF(offline_submission.save_path, ''), excluded.save_path),
+                    last_seen_at = excluded.last_seen_at
+                """,
+                (magnet, item.get("title"), item.get("save_path")),
             )
 
 
@@ -95,11 +134,13 @@ def _record_submissions(magnets):
 def _filter_pending_offline_items(items):
     global _stale_delete_count, _manual_intervention_magnets
 
+    _clear_expired_retry_cooldowns()
     if not items:
         return []
 
     active_by_url = _task_by_url(init.openapi_115.get_offline_tasks())
     _remember_active_tasks(active_by_url.values())
+    _remember_submission_metadata(items)
     hard_timeout_hours, retry_cooldown_hours, max_submit_attempts = _offline_policy()
 
     with SqlLiteLib() as sqlite:
@@ -113,7 +154,7 @@ def _filter_pending_offline_items(items):
             )
         }
 
-    now = datetime.now()
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
     pending = []
     for item in items:
         magnet = item.get('magnet')
@@ -305,6 +346,7 @@ def offline_task_retry():
 def sehua_offline():
     save_path_list= []
     check_results = []
+    submitted_magnets = set()
     sections = init.bot_config.get('sehua_spider', {}).get('sections', [])
     for section in sections:
         section_name = section.get('name', '')
@@ -330,7 +372,9 @@ def sehua_offline():
                         save_path_list.append(save_path)
                     for batch_tasks in batches:
                         task_count = len(batch_tasks.split('\n')) 
-                        offline2115(batch_tasks, task_count, save_path)
+                        submitted_magnets.update(
+                            offline2115(batch_tasks, task_count, save_path)
+                        )
             else:
                 init.logger.info(
                     f"[涩花][{section_name}]板块没有可新提交的离线任务"
@@ -353,6 +397,9 @@ def sehua_offline():
     
     # 获取离线任务状态
     offline_task_status = init.openapi_115.get_offline_tasks()
+    check_results = _postcheck_items(
+        check_results, offline_task_status, submitted_magnets
+    )
     images = []
     time_stamp = int(time.time())
     success_task = []
@@ -442,10 +489,9 @@ def del_images(images):
         if image_path and os.path.exists(image_path):
             try:
                 os.remove(image_path)
-                init.logger.debug(f"已删除临时图片文件: {image_path}")
+                init.logger.debug(f"已删除已完成任务封面: {image_path}")
             except Exception as e:
                 init.logger.warn(f"删除临时图片文件失败: {image_path}, 错误: {e}")
-    init.logger.info("所有临时图片文件已删除!")
     
                 
 def sehua_success_proccesser(item, save_path, task, success_list):
@@ -522,6 +568,7 @@ def sehua_success_proccesser(item, save_path, task, success_list):
 
 def av_daily_offline():
     update_list = []
+    submitted_magnets = set()
     # 找到需要下载的AV
     with SqlLiteLib() as sqlite:
         sql = "SELECT av_number, magnet, publish_date, title, post_url, pub_url, id FROM av_daily_update WHERE is_download=0 ORDER BY publish_date DESC"
@@ -553,7 +600,9 @@ def av_daily_offline():
     if create_offline_url_list:
         for offline_tasks in create_offline_url_list:
             # 离线到115
-            offline2115(offline_tasks, len(update_list), save_path)
+            submitted_magnets.update(
+                offline2115(offline_tasks, len(update_list), save_path)
+            )
     else:
         init.logger.info("AV日更没有可新提交的离线任务")
         return
@@ -562,6 +611,9 @@ def av_daily_offline():
     time.sleep(300)
     # 获取离线任务状态
     offline_task_status = init.openapi_115.get_offline_tasks()
+    update_list = _postcheck_items(
+        update_list, offline_task_status, submitted_magnets
+    )
     time_stamp = int(time.time())
     success_task = []
     # 检查离线下载状态     
@@ -637,18 +689,35 @@ def av_daily_success_proccesser(item, task, save_path):
 
 
 def offline2115(offline_tasks, task_count, save_path):
-    
+    magnets = set(filter(None, offline_tasks.splitlines()))
     # 调用115的离线下载API
     offline_success = init.openapi_115.offline_download_specify_path(
         offline_tasks,
         save_path)
     if not offline_success: 
         init.logger.error(f"{task_count}个离线任务添加离线失败!")
+        magnets = set()
     else:
         init.logger.info(f"{task_count}个离线任务添加离线成功!")
         _record_submissions(offline_tasks.splitlines())
 
     time.sleep(2)
+    return magnets
+
+
+def _postcheck_items(items, offline_tasks, submitted_magnets):
+    active_keys = set(_task_by_url(offline_tasks))
+    submitted_keys = {
+        offline_task_key(magnet)
+        for magnet in submitted_magnets
+        if offline_task_key(magnet)
+    }
+    tracked_keys = active_keys | submitted_keys
+    return [
+        item
+        for item in items
+        if offline_task_key(item.get('magnet')) in tracked_keys
+    ]
 
 def _batch_offline_magnets(magnets):
     batches = []
@@ -747,6 +816,7 @@ def push2aria2(save_path, user_id, cover_image, message):
 def t66y_offline():
     save_path_list= []
     check_results = []
+    submitted_magnets = set()
     
     # 查询所有未下载的任务
     sql = "select * from t66y WHERE is_download=0 order by publish_date desc"
@@ -772,7 +842,9 @@ def t66y_offline():
                     save_path_list.append(save_path)
                 for batch_tasks in batches:
                     task_count = len(batch_tasks.split('\n'))
-                    offline2115(batch_tasks, task_count, save_path)
+                    submitted_magnets.update(
+                        offline2115(batch_tasks, task_count, save_path)
+                    )
         else:
             init.logger.info("t66y没有可新提交的离线任务")
             return
@@ -792,6 +864,9 @@ def t66y_offline():
 
     # 获取离线任务状态
     offline_task_status = init.openapi_115.get_offline_tasks()
+    check_results = _postcheck_items(
+        check_results, offline_task_status, submitted_magnets
+    )
     time_stamp = int(time.time())
     success_task = []
     for item in check_results:
@@ -890,6 +965,7 @@ def javbus_offline():
     save_path_list= []
     check_results = []
     images = []
+    submitted_magnets = set()
     # 查询所有未下载的任务
     sql = "select * from javbus WHERE is_download=0 order by publish_date desc"
     with SqlLiteLib() as sqlite:
@@ -914,7 +990,9 @@ def javbus_offline():
                     save_path_list.append(save_path)
                 for batch_tasks in batches:
                     task_count = len(batch_tasks.split('\n'))
-                    offline2115(batch_tasks, task_count, save_path)
+                    submitted_magnets.update(
+                        offline2115(batch_tasks, task_count, save_path)
+                    )
         else:
             init.logger.info("JavBus没有可新提交的离线任务")
             return
@@ -924,6 +1002,9 @@ def javbus_offline():
 
     # 获取离线任务状态
     offline_task_status = init.openapi_115.get_offline_tasks()
+    check_results = _postcheck_items(
+        check_results, offline_task_status, submitted_magnets
+    )
     time_stamp = int(time.time())
     success_task = []
     total_success = 0

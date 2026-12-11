@@ -3,8 +3,6 @@ from apscheduler.schedulers.blocking import BlockingScheduler
 from apscheduler.triggers.cron import CronTrigger
 import init
 import threading
-import time
-from datetime import datetime, timedelta
 from app.core.subscribe_movie import schedule_movie
 from apscheduler.triggers.interval import IntervalTrigger
 from app.core.av_daily_update import av_daily_update
@@ -14,33 +12,32 @@ from app.core.offline_task_retry import offline_task_retry
 
 scheduler = BlockingScheduler()
 
-def get_sync_time(category):
-    sync_time = {'hour': 3, 'minute': 0}  # 默认时间03:00
-    if category == "sehua":
-        # 使用 or {} 处理配置项为 None 的情况，避免 AttributeError
-        sehua_config = init.bot_config.get("sehua_spider") or {}
-        sehua_sync_time = sehua_config.get("sync_time", "03:00")
+def get_sync_cron(category):
+    defaults = {
+        "sehua": "5 0 * * *",
+        "jav": "0 20 * * *",
+    }
+    config_keys = {
+        "sehua": "sehua_spider",
+        "jav": "av_daily_update",
+    }
+    config = init.bot_config.get(config_keys[category]) or {}
+    value = str(config.get("cron", config.get("sync_time", defaults[category]))).strip()
+    if ":" in value and len(value) == 5:
         try:
-            hour, minute = map(int, sehua_sync_time.split(":"))
-            sync_time['hour'] = hour
-            sync_time['minute'] = minute
-        except Exception as e:
-            init.logger.warn(f"解析涩花同步时间失败: {e}，将使用默认时间 03:00")
-        return sync_time
-    
-    if category == "jav":
-        # 使用 or {} 处理配置项为 None 的情况，避免 AttributeError
-        jav_config = init.bot_config.get("av_daily_update") or {}
-        jav_sync_time = jav_config.get("sync_time", "20:00")
-        try:
-            hour, minute = map(int, jav_sync_time.split(":"))
-            sync_time['hour'] = hour
-            sync_time['minute'] = minute
-        except Exception as e:
-            init.logger.warn(f"解析JAV同步时间失败: {e}，将使用默认时间 20:00")
-        return sync_time
-
-    return sync_time
+            hour, minute = value.split(":")
+            value = f"{int(minute)} {int(hour)} * * *"
+        except ValueError:
+            pass
+    try:
+        CronTrigger.from_crontab(value)
+        return value
+    except ValueError as error:
+        if init.logger:
+            init.logger.warn(
+                f"解析{category}定时规则失败: {error}，使用默认值 {defaults[category]}"
+            )
+        return defaults[category]
 
 def clear_request_count():
     """清除115请求计数"""
@@ -56,16 +53,14 @@ tasks = []
 
 def init_tasks():
     global tasks
-    sehua_sync_time = get_sync_time("sehua")
-    jav_sync_time = get_sync_time("jav")
 
     tasks = [
         {"id": "subscribe_movie_task", "func": schedule_movie, "interval": 4 * 60 * 60, "task_type": "interval"},
-        {"id": "av_daily_update_task", "func": av_daily_update, "hour": jav_sync_time.get("hour", 20), "minute": jav_sync_time.get("minute", 0), "task_type": "time"},
-        {"id": "offline_task_retry_task", "func": offline_task_retry, "hour": "9,18", "minute": 0, "task_type": "time"},
+        {"id": "av_daily_update_task", "func": av_daily_update, "cron": get_sync_cron("jav"), "task_type": "cron"},
+        {"id": "offline_task_retry_task", "func": offline_task_retry, "cron": "0 9,18 * * *", "task_type": "cron"},
         {"id": "retry_failed_downloads", "func": try_to_offline2115_again, "interval": 12 * 60 * 60, "task_type": "interval"},
-        {"id": "clear_request_count_task", "func": clear_request_count, "hour": 0, "minute": 0, "task_type": "time"},
-        {"id": "sehua_spider_task", "func": sehua_spider_start, "hour": sehua_sync_time.get("hour", 3), "minute": sehua_sync_time.get("minute", 0), "task_type": "time"}
+        {"id": "clear_request_count_task", "func": clear_request_count, "cron": "0 0 * * *", "task_type": "cron"},
+        {"id": "sehua_spider_task", "func": sehua_spider_start, "cron": get_sync_cron("sehua"), "task_type": "cron"}
     ]
 
 
@@ -81,15 +76,41 @@ def subscribe_scheduler():
                     IntervalTrigger(seconds=task["interval"]),
                     id=task["id"],
                 )
-            if task['task_type'] == 'time':
+            if task['task_type'] == 'cron':
                 scheduler.add_job(
                     task["func"],
-                    CronTrigger(hour=task["hour"], minute=task["minute"]),
+                    CronTrigger.from_crontab(task["cron"]),
                     id=task["id"],
                 )
     # 确保调度器是启动状态
     if not scheduler.running:
         scheduler.start()
+
+
+def reload_scheduler_config():
+    """Apply supported interval/cron changes without restarting the bot."""
+    init_tasks()
+    for task in tasks:
+        trigger = (
+            IntervalTrigger(seconds=task["interval"])
+            if task["task_type"] == "interval"
+            else CronTrigger.from_crontab(task["cron"])
+        )
+        if scheduler.get_job(task["id"]):
+            scheduler.reschedule_job(task["id"], trigger=trigger)
+        elif scheduler.running:
+            scheduler.add_job(
+                task["func"],
+                trigger,
+                id=task["id"],
+            )
+    if init.logger:
+        init.logger.info("定时任务配置已热重载")
+    return {
+        task["id"]: str(scheduler.get_job(task["id"]).trigger)
+        for task in tasks
+        if scheduler.get_job(task["id"])
+    }
 
 
 def stop_all_subscriptions():

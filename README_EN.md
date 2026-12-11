@@ -223,6 +223,25 @@ Please refer to the comments in `config/config.yaml.example` for configuration d
 - `/sm`      - Subscribe to movies
 - `/q`       - Cancel current session
 
+### Web Console
+
+The web console runs in the same container as the bot. The current read-only version includes resource summaries by directory and time, task status, subscription status, and redacted logs.
+
+Enable it in `config/config.yaml`:
+
+```yaml
+web_console:
+  enable: true
+  host: 0.0.0.0
+  port: 8000
+  username: admin
+  password: your_strong_password
+```
+
+The Compose file maps `8000:8000`. After restarting the container, open `http://server-address:8000`. Keep the console on a trusted LAN or behind an authenticated HTTPS reverse proxy.
+
+Web operations and configuration writes are recorded in the audit view. Saving a new web password converts it to PBKDF2 format. The unauthenticated `/healthz` endpoint can be used by monitoring or orchestration systems.
+
 ### 115 Open Platform Application
 
 **Strongly recommend applying for 115 Open Platform for better user experience**
@@ -249,6 +268,15 @@ bot_name: "@yourbotname"
 tg_api_id: 1122334
 tg_api_hash: 1yh3j4k9dsk0fj3jdufnwrhf62j1k33f
 ```
+
+**Create `user_session.session` from the Web console**
+1. Enter `tg_api_id` and `tg_api_hash` in **Settings**
+2. Restart the service, then open **Telegram Login**
+3. Enter your phone number in international format and the Telegram verification code
+4. Enter your two-step verification password when prompted
+5. Restart the container to load the new `config/user_session.session`
+
+The Session file is replaced atomically only after the complete login succeeds. Cancellation or verification failure preserves the existing file. `create_tg_session_file.py` remains available as an offline fallback.
 
 > **Note**: If you don't configure this step, the bot will still work normally, but cannot handle video files larger than 20MB.
 

@@ -1,0 +1,784 @@
+# pyright: reportMissingImports=false
+import sqlite3
+import sys
+import tempfile
+import time
+import unittest
+from types import SimpleNamespace
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "app"))
+sys.path.insert(0, str(ROOT))
+
+import init
+from app.version import get_version
+from app.web.auth import _sign, _verify, validate_credentials
+from app.web.security import redact_text
+from app.web.services.dashboard import get_dashboard_summary, get_task_detail
+from app.core.offline_submission_control import update_manual_submissions
+from app.web.services import operations
+from app.web.services.config_center import (
+    MASKED_SECRET,
+    preview_config_changes,
+    save_config_changes,
+)
+
+
+class WebConsoleServiceTest(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.temp_dir.name) / "db.db"
+        self.original_db_file = init.DB_FILE
+        self.original_config = init.bot_config
+        init.DB_FILE = str(self.db_path)
+        init.bot_config = {
+            "web_console": {
+                "username": "admin",
+                "password": "test-password",
+            },
+            "av_daily_update": {"save_path": "/AV/日更"},
+            "sehua_spider": {
+                "sections": [{"name": "高清中文字幕", "save_path": "/AV/涩花/高清中文字幕"}]
+            },
+        }
+        self.config_path = Path(self.temp_dir.name) / "config.yaml"
+        self.config_path.write_text(
+            yaml.safe_dump(
+                {
+                    "log_level": "info",
+                    "bot_token": "real-secret-token",
+                    "web_console": {
+                        "enable": False,
+                        "username": "admin",
+                        "password": "real-password",
+                    },
+                    "offline_protection": {"reserve_quota": 10},
+                    "sehua_spider": {
+                        "sections": [
+                            {
+                                "name": "高清中文字幕",
+                                "save_path": "/AV/涩花/高清中文字幕",
+                            }
+                        ]
+                    },
+                    "future_extension": {
+                        "keep_this": True,
+                        "nested": {"value": "unchanged"},
+                    },
+                },
+                allow_unicode=True,
+                sort_keys=False,
+            ),
+            encoding="utf-8",
+        )
+        self.original_config_file = init.CONFIG_FILE
+        init.CONFIG_FILE = str(self.config_path)
+        self.strategy_path = Path(self.temp_dir.name) / "crawling_strategy.yaml"
+        self.strategy_path.write_text(
+            yaml.safe_dump(
+                {
+                    "title_regular": [
+                        {
+                            "section_name": "高清中文字幕",
+                            "strategy_name": "无码字幕",
+                            "pattern": "无码字幕",
+                            "specify_save_path": "/AV/涩花/无码字幕",
+                        }
+                    ]
+                },
+                allow_unicode=True,
+                sort_keys=False,
+            ),
+            encoding="utf-8",
+        )
+        self.original_strategy_file = init.STRATEGY_FILE
+        init.STRATEGY_FILE = str(self.strategy_path)
+
+        with sqlite3.connect(self.db_path) as connection:
+            connection.executescript(
+                """
+                CREATE TABLE offline_submission (
+                    magnet TEXT PRIMARY KEY,
+                    title TEXT,
+                    save_path TEXT,
+                    info_hash TEXT,
+                    first_seen_at DATETIME,
+                    last_seen_at DATETIME,
+                    next_retry_at DATETIME,
+                    retry_count INTEGER DEFAULT 0,
+                    last_status INTEGER,
+                    needs_manual TINYINT DEFAULT 0,
+                    notified_at DATETIME,
+                    completed_at DATETIME,
+                    created_at DATETIME
+                );
+                CREATE TABLE javbus (
+                    id INTEGER PRIMARY KEY,
+                    title TEXT,
+                    magnet TEXT,
+                    save_path TEXT,
+                    is_download TINYINT DEFAULT 0,
+                    created_at DATETIME
+                );
+                """
+            )
+            recent = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
+            old = (datetime.now() - timedelta(days=40)).strftime("%Y-%m-%d %H:%M:%S")
+            connection.execute(
+                """
+                INSERT INTO offline_submission
+                    (magnet, title, save_path, needs_manual, completed_at, created_at)
+                VALUES (?, ?, ?, 0, ?, ?)
+                """,
+                ("magnet:?xt=shared", "共享资源", "/AV/完成", recent, recent),
+            )
+            connection.execute(
+                """
+                INSERT INTO offline_submission
+                    (magnet, title, save_path, needs_manual, created_at)
+                VALUES (?, ?, ?, 1, ?)
+                """,
+                ("magnet:?xt=manual", "人工资源", "/AV/待处理", recent),
+            )
+            connection.execute(
+                """
+                INSERT INTO javbus
+                    (title, magnet, save_path, is_download, created_at)
+                VALUES (?, ?, ?, 0, ?)
+                """,
+                ("共享资源", "magnet:?xt=shared", "/AV/完成", recent),
+            )
+            connection.execute(
+                """
+                INSERT INTO javbus
+                    (title, magnet, save_path, is_download, created_at)
+                VALUES (?, ?, ?, 0, ?)
+                """,
+                ("旧资源", "magnet:?xt=old", "/电影", old),
+            )
+            connection.execute("ALTER TABLE javbus ADD COLUMN pub_url TEXT")
+            connection.execute(
+                "UPDATE javbus SET pub_url = ? WHERE magnet = ?",
+                ("https://example.test/topic/1", "magnet:?xt=shared"),
+            )
+
+    def tearDown(self):
+        init.DB_FILE = self.original_db_file
+        init.bot_config = self.original_config
+        init.CONFIG_FILE = self.original_config_file
+        init.STRATEGY_FILE = self.original_strategy_file
+        self.temp_dir.cleanup()
+
+    def test_dashboard_groups_by_directory_and_deduplicates(self):
+        summary = get_dashboard_summary(days=30, bucket="day")
+
+        self.assertEqual(summary["totals"]["resources"], 2)
+        self.assertEqual(summary["totals"]["completed"], 1)
+        self.assertEqual(summary["totals"]["manual"], 1)
+        self.assertEqual(summary["totals"]["directories"], 2)
+        directories = {item["path"]: item for item in summary["directories"]}
+        self.assertEqual(directories["/AV/完成"]["completed"], 1)
+        self.assertEqual(directories["/AV/待处理"]["manual"], 1)
+        self.assertEqual(len(summary["directory_time_series"]), 2)
+
+    def test_dashboard_supports_all_time_and_week_bucket(self):
+        summary = get_dashboard_summary(days=0, bucket="week")
+
+        self.assertEqual(summary["range_days"], 0)
+        self.assertEqual(summary["bucket"], "week")
+        self.assertEqual(summary["totals"]["resources"], 3)
+
+    def test_auth_and_log_redaction(self):
+        self.assertEqual(get_version(), "v3.5.0")
+        self.assertTrue(validate_credentials("admin", "test-password"))
+        self.assertFalse(validate_credentials("admin", "wrong"))
+        token = _sign({"username": "admin", "expires_at": 4102444800})
+        self.assertEqual(_verify(token), {"username": "admin", "expires_at": 4102444800})
+
+        redacted = redact_text("bot_token=123456:secret access_token: abcdef")
+        self.assertNotIn("123456:secret", redacted)
+        self.assertNotIn("abcdef", redacted)
+        self.assertIn("***REDACTED***", redacted)
+
+    def test_manual_task_actions_only_touch_manual_rows(self):
+        from app.web.services.dashboard import get_tasks
+
+        with sqlite3.connect(self.db_path) as connection:
+            connection.execute(
+                """
+                UPDATE offline_submission
+                SET next_retry_at = datetime('now', '-1 hour')
+                WHERE magnet = ?
+                """,
+                ("magnet:?xt=manual",),
+            )
+        tasks = get_tasks(page=1, page_size=20, status="manual")
+        self.assertIn("source_url", tasks["items"][0])
+        self.assertIsNone(tasks["items"][0]["next_retry_at"])
+        self.assertEqual(tasks["items"][0]["retry_state"], "manual")
+        detail = get_task_detail("magnet:?xt=manual")
+        self.assertIn("source_url", detail)
+        self.assertIsNone(detail["source_url"])
+        self.assertIsNone(detail["next_retry_at"])
+        self.assertEqual(detail["retry_state"], "manual")
+        self.assertEqual(detail["max_submit_attempts"], 2)
+        self.assertEqual(
+            update_manual_submissions("retry", ["magnet:?xt=shared"]),
+            0,
+        )
+        self.assertEqual(
+            update_manual_submissions("ignore", ["magnet:?xt=manual"]),
+            1,
+        )
+
+        with sqlite3.connect(self.db_path) as connection:
+            ignored = connection.execute(
+                "SELECT needs_manual FROM offline_submission WHERE magnet = ?",
+                ("magnet:?xt=manual",),
+            ).fetchone()
+            completed = connection.execute(
+                "SELECT needs_manual FROM offline_submission WHERE magnet = ?",
+                ("magnet:?xt=shared",),
+            ).fetchone()
+        self.assertEqual(ignored[0], -1)
+        self.assertEqual(completed[0], 0)
+
+        self.assertEqual(
+            update_manual_submissions("retry", ["magnet:?xt=manual"]),
+            1,
+        )
+        with sqlite3.connect(self.db_path) as connection:
+            restored = connection.execute(
+                "SELECT needs_manual, retry_count, next_retry_at FROM offline_submission WHERE magnet = ?",
+                ("magnet:?xt=manual",),
+            ).fetchone()
+        self.assertEqual(restored[0], 0)
+        self.assertEqual(restored[1], 0)
+        self.assertIsNone(restored[2])
+
+    def test_task_retry_display_states_are_explicit(self):
+        magnet = "magnet:?xt=manual"
+        with sqlite3.connect(self.db_path) as connection:
+            connection.execute(
+                """
+                UPDATE offline_submission
+                SET needs_manual = 0, retry_count = 1, last_status = -1,
+                    next_retry_at = NULL
+                WHERE magnet = ?
+                """,
+                (magnet,),
+            )
+
+        task = get_task_detail(magnet)
+        self.assertEqual(task["retry_state"], "waiting_retry")
+        self.assertIsNotNone(task["next_retry_at"])
+
+        with sqlite3.connect(self.db_path) as connection:
+            connection.execute(
+                """
+                UPDATE offline_submission
+                SET retry_count = 2, next_retry_at = datetime('now', '+1 hour')
+                WHERE magnet = ?
+                """,
+                (magnet,),
+            )
+        self.assertEqual(get_task_detail(magnet)["retry_state"], "cooldown")
+
+        with sqlite3.connect(self.db_path) as connection:
+            connection.execute(
+                """
+                UPDATE offline_submission
+                SET next_retry_at = NULL
+                WHERE magnet = ?
+                """,
+                (magnet,),
+            )
+        task = get_task_detail(magnet)
+        self.assertEqual(task["retry_state"], "retry_exhausted")
+        self.assertIsNone(task["next_retry_at"])
+
+    def test_expired_retry_cooldown_is_cleared(self):
+        from app.core.offline_task_retry import _filter_pending_offline_items
+
+        with sqlite3.connect(self.db_path) as connection:
+            connection.execute(
+                """
+                UPDATE offline_submission
+                SET next_retry_at = datetime('now', '-1 hour')
+                WHERE magnet = ?
+                """,
+                ("magnet:?xt=manual",),
+            )
+
+        self.assertEqual(_filter_pending_offline_items([]), [])
+
+        with sqlite3.connect(self.db_path) as connection:
+            cooldown = connection.execute(
+                "SELECT next_retry_at FROM offline_submission WHERE magnet = ?",
+                ("magnet:?xt=manual",),
+            ).fetchone()
+        self.assertIsNone(cooldown[0])
+
+    def test_next_offline_retry_schedule(self):
+        from app.web.services.dashboard import _next_offline_retry_at
+
+        self.assertEqual(
+            _next_offline_retry_at(datetime(2026, 12, 7, 3, 0, tzinfo=timezone.utc)),
+            "2026-12-07 10:00:00",
+        )
+        self.assertEqual(
+            _next_offline_retry_at(datetime(2026, 12, 7, 11, 0, tzinfo=timezone.utc)),
+            "2026-12-08 01:00:00",
+        )
+
+    def test_task_search_filters_before_pagination(self):
+        from app.web.services.dashboard import get_tasks
+
+        with sqlite3.connect(self.db_path) as connection:
+            connection.execute(
+                """
+                INSERT INTO offline_submission
+                    (magnet, title, save_path, needs_manual, created_at)
+                VALUES (?, ?, ?, -1, datetime('now'))
+                """,
+                ("magnet:?xt=search-newest", "最新资源", "/AV/ignored/newest"),
+            )
+            connection.execute(
+                """
+                INSERT INTO offline_submission
+                    (magnet, title, save_path, needs_manual, created_at)
+                VALUES (?, ?, ?, -1, datetime('now', '-1 day'))
+                """,
+                ("magnet:?xt=search-target", "目标 MREC-016", "/AV/ignored/target"),
+            )
+
+        result = get_tasks(page=1, page_size=1, status="ignored", keyword="MREC-016")
+        self.assertEqual(result["total"], 1)
+        self.assertEqual(result["items"][0]["title"], "目标 MREC-016")
+
+    def test_postcheck_excludes_unsubmitted_ignored_items(self):
+        from app.core.offline_task_retry import _postcheck_items
+
+        ignored = {"magnet": "magnet:?xt=urn:btih:ignored", "title": "已忽略"}
+        submitted = {"magnet": "magnet:?xt=urn:btih:submitted", "title": "已提交"}
+        active = {"magnet": "magnet:?xt=urn:btih:active", "title": "运行中"}
+        offline_tasks = [{"url": active["magnet"], "status": 1}]
+
+        result = _postcheck_items(
+            [ignored, submitted, active],
+            offline_tasks,
+            {submitted["magnet"]},
+        )
+
+        self.assertEqual(
+            [item["title"] for item in result],
+            ["已提交", "运行中"],
+        )
+
+    def test_subscription_rejects_duplicate_running_job(self):
+        original_runner = operations._run_subscription
+        operations._run_subscription = lambda source_id: time.sleep(0.15)
+        try:
+            first = operations.start_subscription("admin", "javbus")
+            with self.assertRaises(RuntimeError):
+                operations.start_subscription("admin", "javbus")
+            deadline = time.monotonic() + 2
+            while operations.get_operation(first["id"])["state"] == "running":
+                if time.monotonic() > deadline:
+                    self.fail("后台订阅任务未结束")
+                time.sleep(0.02)
+            self.assertEqual(
+                operations.get_operation(first["id"])["state"],
+                "completed",
+            )
+        finally:
+            operations._run_subscription = original_runner
+
+    def test_config_preview_redacts_secrets_and_save_creates_backup(self):
+        preview = preview_config_changes(
+            {
+                "log_level": "debug",
+                "bot_token": MASKED_SECRET,
+                "web_console.password": "new-password",
+            }
+        )
+        self.assertNotIn("real-secret-token", preview["diff"])
+        self.assertNotIn("new-password", preview["diff"])
+        self.assertIn("log_level", preview["diff"])
+        self.assertTrue(preview["restart_required"])
+
+        result = save_config_changes(
+            "admin",
+            {
+                "log_level": "debug",
+                "bot_token": MASKED_SECRET,
+            },
+        )
+        self.assertTrue(result["saved"])
+        self.assertTrue(Path(str(self.config_path) + ".bak").is_file())
+        saved = yaml.safe_load(self.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["log_level"], "debug")
+        self.assertEqual(saved["bot_token"], "real-secret-token")
+        self.assertEqual(saved["future_extension"]["nested"]["value"], "unchanged")
+
+    def test_dynamic_directory_schema_and_validation(self):
+        from app.web.services.config_center import get_config_schema
+
+        schema = get_config_schema()
+        group_ids = [group["id"] for group in schema["groups"]]
+        self.assertIn("directories", group_ids)
+        self.assertIn("sehua", group_ids)
+        self.assertIn("javbus", group_ids)
+        self.assertIn("t66y", group_ids)
+        field_paths = {
+            field["path"]
+            for group in schema["groups"]
+            for section in group["sections"]
+            for field in section["fields"]
+        }
+        self.assertIn("category_folder", field_paths)
+        self.assertIn("sehua_spider.sections", field_paths)
+        self.assertIn("rsshub.javbus.category", field_paths)
+        self.assertIn("rsshub.t66y.sections", field_paths)
+
+        result = preview_config_changes(
+            {
+                "category_folder": [
+                    {
+                        "name": "movies",
+                        "display_name": "电影",
+                        "path_map": [{"name": "外语电影", "path": "/影视/电影/外语电影"}],
+                    }
+                ],
+                "sehua_spider.sections": [
+                    {"name": "国产原创", "save_path": "/AV/涩花/国产原创"}
+                ],
+            }
+        )
+        self.assertIn("category_folder", result["changes"])
+        self.assertIn("sehua_spider.sections", result["changes"])
+
+        with self.assertRaises(ValueError):
+            preview_config_changes(
+                {"sehua_spider.sections": [{"name": "", "save_path": "/AV"}]}
+            )
+
+    def test_cron_config_legacy_conversion_and_full_preview(self):
+        from app.web.services.config_center import get_config_schema
+        from app.core.scheduler import get_sync_cron
+
+        config_path = Path(init.CONFIG_FILE)
+        current = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        current["av_daily_update"] = {
+            "enable": True,
+            "sync_time": "20:30",
+        }
+        config_path.write_text(
+            yaml.safe_dump(current, allow_unicode=True, sort_keys=False),
+            encoding="utf-8",
+        )
+        schema = get_config_schema()
+        fields = {
+            field["path"]: field
+            for group in schema["groups"]
+            for section in group["sections"]
+            for field in section["fields"]
+        }
+        self.assertEqual(fields["av_daily_update.cron"]["value"], "30 20 * * *")
+
+        init.bot_config = {
+            **init.bot_config,
+            "av_daily_update": {"sync_time": "20:30"},
+            "sehua_spider": {"cron": "0 */6 * * *"},
+        }
+        self.assertEqual(get_sync_cron("jav"), "30 20 * * *")
+        self.assertEqual(get_sync_cron("sehua"), "0 */6 * * *")
+
+        preview = preview_config_changes(
+            {"av_daily_update.cron": "15 3 * * 1,4"}
+        )
+        self.assertIn("cron: 15 3 * * 1,4", preview["final_yaml"])
+        self.assertTrue(preview["changed_lines"])
+        self.assertNotIn("real-secret-token", preview["final_yaml"])
+
+    def test_category_id_is_generated_and_javbus_input_remains_editable(self):
+        result = preview_config_changes(
+            {
+                "category_folder": [
+                    {
+                        "display_name": "新分类",
+                        "path_map": [{"name": "默认目录", "path": "/AV/新分类"}],
+                    }
+                ],
+                "rsshub.javbus.category": [
+                    {
+                        "name": "厂商",
+                        "route": "/javbus/search",
+                        "need_input": True,
+                        "save_path": "/AV/JavBus/厂商",
+                    }
+                ],
+            }
+        )
+        category = result["changes"]["category_folder"]["after"][0]
+        javbus = result["changes"]["rsshub.javbus.category"]["after"][0]
+        self.assertTrue(category["name"].startswith("category_") or "_" in category["name"])
+        self.assertTrue(javbus["need_input"])
+
+    def test_web_password_is_hashed_on_save(self):
+        result = save_config_changes(
+            "admin",
+            {"web_console.password": "strong-local-password"},
+        )
+        self.assertTrue(result["saved"])
+        saved = yaml.safe_load(self.config_path.read_text(encoding="utf-8"))
+        self.assertNotIn("password", saved["web_console"])
+        self.assertTrue(saved["web_console"]["password_hash"].startswith("pbkdf2_sha256$"))
+        init.bot_config = saved
+        self.assertTrue(validate_credentials("admin", "strong-local-password"))
+        self.assertFalse(validate_credentials("admin", "wrong-password"))
+
+    def test_blank_secret_fields_preserve_existing_values(self):
+        before = yaml.safe_load(self.config_path.read_text(encoding="utf-8"))
+        preview = preview_config_changes(
+            {
+                "log_level": "warning",
+                "bot_token": "",
+                "ai.api_key": "",
+            }
+        )
+        result = save_config_changes(
+            "admin",
+            {
+                "log_level": "warning",
+                "bot_token": "",
+                "ai.api_key": "",
+            },
+        )
+        after = yaml.safe_load(self.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(after["bot_token"], before["bot_token"])
+        self.assertNotIn("ai", after)
+        self.assertTrue(result["saved"])
+        self.assertTrue(preview["secrets_redacted"])
+
+    def test_sehua_strategy_preview_and_save(self):
+        from app.web.services.config_center import get_config_schema
+
+        schema = get_config_schema()
+        sehua = next(group for group in schema["groups"] if group["id"] == "sehua")
+        strategy_field = next(
+            field
+            for section in sehua["sections"]
+            for field in section["fields"]
+            if field["path"] == "strategy.title_regular"
+        )
+        self.assertEqual(strategy_field["value"][0]["section_name"], "高清中文字幕")
+        self.assertTrue(strategy_field["columns"][0]["options"])
+
+        preview = preview_config_changes(
+            {
+                "strategy.title_regular": [
+                    {
+                        "section_name": "高清中文字幕",
+                        "strategy_name": "无码破解",
+                        "pattern": "无码破解",
+                        "specify_save_path": "/AV/涩花/无码破解",
+                    }
+                ]
+            }
+        )
+        self.assertTrue(preview["strategy_changed"])
+        self.assertIn("无码破解", preview["final_strategy_yaml"])
+        result = save_config_changes("admin", {
+            "strategy.title_regular": [
+                {
+                    "section_name": "高清中文字幕",
+                    "strategy_name": "无码破解",
+                    "pattern": "无码破解",
+                    "specify_save_path": "/AV/涩花/无码破解",
+                }
+            ]
+        })
+        self.assertTrue(result["saved"])
+        saved = yaml.safe_load(self.strategy_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["title_regular"][0]["pattern"], "无码破解")
+        self.assertTrue(Path(str(self.strategy_path) + ".bak").is_file())
+
+        with self.assertRaises(ValueError):
+            preview_config_changes({
+                "strategy.title_regular": [{
+                    "section_name": "高清中文字幕",
+                    "strategy_name": "非法正则",
+                    "pattern": "[",
+                    "specify_save_path": "",
+                }]
+            })
+
+    def test_health_and_same_origin_controls(self):
+        from app.web.server import create_app
+        from fastapi.testclient import TestClient
+
+        client = TestClient(create_app())
+        health = client.get("/healthz")
+        self.assertEqual(health.status_code, 200)
+        self.assertIn(health.json()["status"], {"ok", "degraded"})
+        response = client.post(
+            "/api/auth/login",
+            headers={"Origin": "https://evil.example"},
+            json={"username": "admin", "password": "wrong"},
+        )
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.headers["X-Frame-Options"], "DENY")
+
+
+class TelegramSessionServiceTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.original_session_file = init.TG_SESSION_FILE
+        self.original_config = init.bot_config
+        init.TG_SESSION_FILE = str(Path(self.temp_dir.name) / "user_session.session")
+        init.bot_config = {
+            "tg_api_id": "12345",
+            "tg_api_hash": "valid-api-hash",
+        }
+
+        from app.web.services import telegram_session
+
+        self.service = telegram_session
+        self.original_client = telegram_session.TelegramClient
+        telegram_session._flows.clear()
+        telegram_session._active_flow_id = None
+        telegram_session._validation_in_progress = False
+        telegram_session._validation_result = {
+            "state": "unchecked",
+            "checked_at": None,
+            "account": None,
+            "detail": None,
+        }
+
+        test = self
+
+        class FakeTelegramClient:
+            require_password = False
+            password_attempts = 0
+            authorized = False
+
+            def __init__(self, **kwargs):
+                self.session_path = f"{kwargs['session']}.session"
+                test.client = self
+
+            async def connect(self):
+                return True
+
+            async def disconnect(self):
+                return None
+
+            async def is_user_authorized(self):
+                return self.authorized
+
+            async def send_code_request(self, phone):
+                self.phone = phone
+                return SimpleNamespace(phone_code_hash="phone-code-hash")
+
+            async def sign_in(self, **kwargs):
+                if "code" in kwargs and self.require_password:
+                    from telethon.errors import SessionPasswordNeededError
+
+                    raise SessionPasswordNeededError(request=None)
+                self.password_attempts += 1
+                Path(self.session_path).write_text("generated-session", encoding="utf-8")
+
+            async def get_me(self):
+                return SimpleNamespace(first_name="测试用户", username="test_user")
+
+        self.fake_client = FakeTelegramClient
+        telegram_session.TelegramClient = FakeTelegramClient
+
+    def tearDown(self):
+        self.service.TelegramClient = self.original_client
+        self.service._flows.clear()
+        self.service._active_flow_id = None
+        self.service._validation_in_progress = False
+        init.TG_SESSION_FILE = self.original_session_file
+        init.bot_config = self.original_config
+        self.temp_dir.cleanup()
+
+    async def test_code_login_replaces_session_only_after_success(self):
+        Path(init.TG_SESSION_FILE).write_text("old-session", encoding="utf-8")
+
+        flow = await self.service.start_telegram_session(
+            "admin", "+8613812345678", replace=True
+        )
+        self.assertEqual(flow["state"], "awaiting_code")
+        self.assertEqual(flow["phone_masked"], "+861****5678")
+        self.assertEqual(Path(init.TG_SESSION_FILE).read_text(), "old-session")
+
+        completed = await self.service.submit_telegram_code(
+            "admin", flow["request_id"], "12345"
+        )
+        self.assertEqual(completed["state"], "completed")
+        self.assertEqual(completed["account"]["username"], "test_user")
+        self.assertEqual(
+            Path(init.TG_SESSION_FILE).read_text(encoding="utf-8"),
+            "generated-session",
+        )
+        self.assertEqual(Path(init.TG_SESSION_FILE).stat().st_mode & 0o777, 0o600)
+        self.assertFalse(self.service._flows)
+
+    async def test_two_factor_password_is_a_separate_safe_step(self):
+        self.fake_client.require_password = True
+        flow = await self.service.start_telegram_session(
+            "admin", "+8613812345678"
+        )
+        password_flow = await self.service.submit_telegram_code(
+            "admin", flow["request_id"], "12345"
+        )
+        self.assertEqual(password_flow["state"], "awaiting_password")
+        self.assertFalse(Path(init.TG_SESSION_FILE).exists())
+
+        completed = await self.service.submit_telegram_password(
+            "admin", flow["request_id"], "secret-password"
+        )
+        self.assertEqual(completed["state"], "completed")
+        self.assertTrue(Path(init.TG_SESSION_FILE).is_file())
+
+    async def test_cancel_removes_temporary_state_and_preserves_existing_session(self):
+        target = Path(init.TG_SESSION_FILE)
+        target.write_text("old-session", encoding="utf-8")
+        flow = await self.service.start_telegram_session(
+            "admin", "+8613812345678", replace=True
+        )
+
+        result = await self.service.cancel_telegram_session(
+            "admin", flow["request_id"]
+        )
+
+        self.assertTrue(result["cancelled"])
+        self.assertEqual(target.read_text(encoding="utf-8"), "old-session")
+        self.assertFalse(list(target.parent.glob(".telegram-login-*")))
+        self.assertIsNone(self.service._active_flow_id)
+
+    async def test_session_validity_check_uses_cache_and_preserves_file(self):
+        target = Path(init.TG_SESSION_FILE)
+        target.write_text("existing-session", encoding="utf-8")
+        self.fake_client.authorized = True
+
+        first = await self.service.check_telegram_session(force=True)
+        self.assertEqual(first["state"], "valid")
+        self.assertEqual(first["account"]["username"], "test_user")
+        self.assertEqual(target.read_text(encoding="utf-8"), "existing-session")
+
+        self.fake_client.authorized = False
+        cached = await self.service.check_telegram_session()
+        self.assertEqual(cached["state"], "valid")
+
+        refreshed = await self.service.check_telegram_session(force=True)
+        self.assertEqual(refreshed["state"], "invalid")
+        self.assertEqual(target.read_text(encoding="utf-8"), "existing-session")
+
+
+if __name__ == "__main__":
+    unittest.main()

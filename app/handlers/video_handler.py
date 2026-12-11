@@ -35,10 +35,18 @@ async def save_video2115(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await init.tg_user_client.connect()
         
         if not await init.tg_user_client.is_user_authorized():
+            from app.web.services.telegram_session import mark_telegram_session_invalid
+
+            mark_telegram_session_invalid("使用大视频功能时发现 Session 已失效")
             await update.message.reply_text("❌ Telegram 用户客户端未授权！")
             return
             
     except Exception as e:
+        from app.web.services.telegram_session import mark_telegram_session_check_error
+
+        mark_telegram_session_check_error(
+            f"用户客户端连接或授权检查失败（{type(e).__name__}）"
+        )
         init.logger.error(f"Telegram 用户客户端连接失败: {e}")
         await update.message.reply_text(f"❌ 连接失败: {str(e)}")
         return

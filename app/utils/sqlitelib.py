@@ -19,7 +19,8 @@ class SqlLiteLib:
         self.close()  # 自动关闭连接
 
     def connect(self, db_file:str):
-        self.conn = sqlite3.connect(db_file)
+        self.conn = sqlite3.connect(db_file, timeout=30)
+        self.conn.execute("PRAGMA busy_timeout = 30000")
         self.cursor = self.conn.cursor()
 
     def execute_sql(self, sql: str, params: tuple = ()):

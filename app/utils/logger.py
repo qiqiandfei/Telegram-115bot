@@ -23,7 +23,7 @@ class Logger:
         if not debug_model:
             from app.init import CONFIG
             # 日志文件输出
-            fs = logging.FileHandler(os.path.join(CONFIG, "115bot.log"), encoding="utf-8", mode='w')
+            fs = logging.FileHandler(os.path.join(CONFIG, "115bot.log"), encoding="utf-8", mode='a')
             fs.setLevel(level)
             fs.setFormatter(fmt)
             self.logger.addHandler(fs)

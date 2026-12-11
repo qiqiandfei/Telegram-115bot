@@ -11,3 +11,5 @@ urllib3==2.5.0
 Pillow==11.2.1
 aria2p==0.12.1
 PySocks==1.7.1
+fastapi>=0.115.0,<1.0
+uvicorn>=0.34.0,<1.0

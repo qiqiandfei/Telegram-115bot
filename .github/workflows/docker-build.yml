@@ -1,49 +1,122 @@
-name: Build Multi-Platform Docker Images with Triple Tags
+name: Build and Push Multi-Platform Docker Images
 
 on:
-  # 1. 推送到 main 分支时触发（避免重复构建）
   push:
     branches:
-      - main        # 只在推送到主分支时构建
-      
-  # 2. Pull Request 时触发（仅构建测试，不推送）
+      - main
+    tags:
+      - "v*.*.*"
+      - "*.*.*"
   pull_request:
     branches:
       - main
-      
-  # 3. 手动触发（可选自定义版本号）
   workflow_dispatch:
     inputs:
       custom_version:
-        description: '自定义版本号 (支持 v 前缀，如: v3.2.19 或 3.2.19, 留空则自动检测)'
+        description: "版本号（可带 v，例如 v3.5.0；留空时从 update.md 读取）"
         required: false
-        default: ''
+        default: ""
         type: string
       force_rebuild:
-        description: '强制重建（忽略缓存）'
+        description: "忽略缓存并强制重新构建"
         required: false
         default: false
         type: boolean
 
 env:
   REGISTRY: docker.io
-  IMAGE_NAME: qiqiandfei/115-bot  # 替换为您的Docker Hub用户名/仓库名
+  IMAGE_NAME: qiqiandfei/115-bot
+  DOCKERFILE: Dockerfile.full
+  PLATFORMS: linux/amd64,linux/arm64
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-      packages: write
-      
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve image version
+        id: version
+        env:
+          CUSTOM_VERSION: ${{ inputs.custom_version }}
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          timestamp="$(date -u +'%Y%m%d-%H%M%S')"
+          short_sha="${GITHUB_SHA::7}"
+          file_version=""
+          if [[ -f update.md ]]; then
+            file_version="$(grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' update.md | head -n 1 || true)"
+          fi
+
+          if [[ -n "${CUSTOM_VERSION}" ]]; then
+            version="${CUSTOM_VERSION}"
+            source="manual"
+          elif [[ "${REF_TYPE}" == "tag" ]]; then
+            version="${REF_NAME}"
+            source="git_tag"
+          elif [[ -n "${file_version}" ]]; then
+            version="${file_version}"
+            source="update_md"
+          elif [[ "${HEAD_COMMIT_MESSAGE}" =~ (v?[0-9]+\.[0-9]+\.[0-9]+) ]]; then
+            version="${BASH_REMATCH[1]}"
+            source="commit_message"
+          else
+            version="dev-${timestamp}-${short_sha}"
+            source="generated"
+          fi
+
+          if [[ "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            version="v${version}"
+          fi
+          if [[ ! "${version}" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+            echo "::error::Invalid Docker image version: ${version}"
+            exit 1
+          fi
+
+          {
+            echo "version=${version}"
+            echo "source=${source}"
+            echo "short_sha=${short_sha}"
+          } >> "${GITHUB_OUTPUT}"
+
+          echo "Image version: ${version}"
+          echo "Version source: ${source}"
+
+      - name: Prepare Docker tags
+        id: tags
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.number }}
+        run: |
+          set -euo pipefail
+
+          if [[ "${EVENT_NAME}" == "pull_request" ]]; then
+            tags="${IMAGE_NAME}:pr-${PR_NUMBER}"
+          else
+            tags="${IMAGE_NAME}:latest,${IMAGE_NAME}:beta,${IMAGE_NAME}:${VERSION}"
+          fi
+
+          echo "tags=${tags}" >> "${GITHUB_OUTPUT}"
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
         with:
-          platforms: linux/amd64,linux/arm64
+          platforms: all
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -56,289 +129,93 @@ jobs:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
 
-      - name: Extract version from commit or tag
-        id: version
-        run: |
-          # 设置基础信息
-          TIMESTAMP=$(date +%Y%m%d-%H%M%S)
-          SHORT_SHA=${GITHUB_SHA::7}
-          COMMIT_MSG="${{ github.event.head_commit.message }}"
-          
-          echo "🔍 Analyzing version sources..."
-          echo "📝 Commit message: ${COMMIT_MSG}"
-          echo "🔗 GitHub ref: ${GITHUB_REF}"
-          
-          # 0. 优先级0: 从 update.md 读取版本 (作为 Release 的来源)
-          if [[ -f "update.md" ]]; then
-             # 提取版本号: 查找 vX.Y.Z 格式
-             FILE_VERSION=$(grep -oE "v[0-9]+\.[0-9]+\.[0-9]+" update.md | head -n1)
-             if [[ -n "$FILE_VERSION" ]]; then
-               echo "📄 Found version in update.md: $FILE_VERSION"
-               echo "file_version=${FILE_VERSION}" >> $GITHUB_OUTPUT
-             fi
-          fi
-
-          # 1. 优先级1: 手动触发的自定义版本
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" && -n "${{ github.event.inputs.custom_version }}" ]]; then
-            VERSION="${{ github.event.inputs.custom_version }}"
-            # 如果手动输入没有 v 前缀且是版本号格式，自动添加 v 前缀
-            if [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-              VERSION="v${VERSION}"
-            fi
-            VERSION_SOURCE="manual_input"
-            echo "✅ Using manual input version: ${VERSION}"
-            
-          # 2. 优先级2: Git 标签（如 v3.2.19）
-          elif [[ $GITHUB_REF == refs/tags/* ]]; then
-            VERSION=${GITHUB_REF#refs/tags/}
-            # 保留 v 前缀，如果没有则添加
-            if [[ ! "$VERSION" =~ ^v ]]; then
-              VERSION="v${VERSION}"
-            fi
-            VERSION_SOURCE="git_tag"
-            echo "✅ Using git tag version: ${VERSION}"
-            
-          # 3. 优先级3: 使用 update.md 中的版本 (如果存在)
-          elif [[ -n "$FILE_VERSION" ]]; then
-            VERSION="$FILE_VERSION"
-            VERSION_SOURCE="update_md"
-            echo "✅ Using version from update.md: ${VERSION}"
-
-          # 4. 优先级4: 从 commit 消息中提取版本号（支持多种格式）
-          elif echo "${COMMIT_MSG}" | grep -qE "(v?[0-9]+\.[0-9]+\.[0-9]+)"; then
-            # 提取版本号: 支持 v3.2.19, 3.2.19, version 3.2.19 等格式
-            VERSION=$(echo "${COMMIT_MSG}" | grep -oE "(v?[0-9]+\.[0-9]+\.[0-9]+)" | head -n1)
-            # 确保有 v 前缀
-            if [[ ! "$VERSION" =~ ^v ]]; then
-              VERSION="v${VERSION}"
-            fi
-            VERSION_SOURCE="commit_message"
-            echo "✅ Extracted version from commit message: ${VERSION}"
-            
-          # 5. 优先级5: 查找最近的 git 标签
-          elif git describe --tags --abbrev=0 2>/dev/null; then
-            LATEST_TAG=$(git describe --tags --abbrev=0 2>/dev/null)
-            # 保留原始标签格式，但确保有 v 前缀
-            if [[ ! "$LATEST_TAG" =~ ^v ]]; then
-              LATEST_TAG="v${LATEST_TAG}"
-            fi
-            VERSION="$LATEST_TAG"
-            # 如果不是当前提交的标签，添加后缀
-            if [[ "$(git rev-list -n 1 ${LATEST_TAG})" != "${GITHUB_SHA}" ]]; then
-              VERSION="${VERSION}-${SHORT_SHA}"
-            fi
-            VERSION_SOURCE="latest_git_tag"
-            echo "✅ Using latest git tag: ${VERSION}"
-            
-          # 6. 默认: 生成基于时间戳的版本
-          else
-            if [[ $GITHUB_REF == refs/heads/main ]]; then
-              VERSION="${TIMESTAMP}-${SHORT_SHA}"
-              VERSION_SOURCE="timestamp_main"
-            elif [[ $GITHUB_REF == refs/heads/develop ]]; then
-              VERSION="dev-${TIMESTAMP}-${SHORT_SHA}"
-              VERSION_SOURCE="timestamp_dev"
-            else
-              BRANCH_NAME=${GITHUB_REF#refs/heads/}
-              BRANCH_NAME=${BRANCH_NAME//\//-}
-              VERSION="${BRANCH_NAME}-${TIMESTAMP}-${SHORT_SHA}"
-              VERSION_SOURCE="timestamp_branch"
-            fi
-            echo "⚠️ No version found, generated: ${VERSION}"
-          fi
-          
-          # 输出版本信息
-          echo "version=${VERSION}" >> $GITHUB_OUTPUT
-          echo "version_source=${VERSION_SOURCE}" >> $GITHUB_OUTPUT
-          echo "timestamp=${TIMESTAMP}" >> $GITHUB_OUTPUT
-          echo "short_sha=${SHORT_SHA}" >> $GITHUB_OUTPUT
-          
-          # 如果使用了 update.md 的版本，设置 release 标记
-          if [[ "$VERSION_SOURCE" == "update_md" ]]; then
-             echo "should_release=true" >> $GITHUB_OUTPUT
-          else
-             echo "should_release=false" >> $GITHUB_OUTPUT
-          fi
-          
-          echo ""
-          echo "📋 Version Summary:"
-          echo "🏷️ Final version: ${VERSION}"
-          echo "📍 Source: ${VERSION_SOURCE}"
-          echo "📅 Timestamp: ${TIMESTAMP}"
-          echo "🔍 Short SHA: ${SHORT_SHA}"
-
-      - name: Prepare tags
-        id: tags
-        run: |
-          VERSION="${{ steps.version.outputs.version }}"
-          
-          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
-            # PR 只构建测试，使用特殊标签
-            TAGS="${{ env.IMAGE_NAME }}:pr-${{ github.event.number }}"
-            echo "🔄 PR build - Tag: pr-${{ github.event.number }}"
-          else
-            # 正常构建 - 创建三个标签
-            TAGS="${{ env.IMAGE_NAME }}:latest"
-            TAGS="${TAGS},${{ env.IMAGE_NAME }}:beta" 
-            TAGS="${TAGS},${{ env.IMAGE_NAME }}:${VERSION}"
-            
-            echo "🏷️ Building with triple tags:"
-            echo "   📌 latest"
-            echo "   🧪 beta" 
-            echo "   🔢 ${VERSION}"
-          fi
-          
-          echo "tags=${TAGS}" >> $GITHUB_OUTPUT
-
-      - name: Generate labels
-        id: labels
-        run: |
-          LABELS="org.opencontainers.image.title=Telegram-115Bot"
-          LABELS="${LABELS},org.opencontainers.image.description=A Telegram bot for 115 cloud storage management"
-          LABELS="${LABELS},org.opencontainers.image.source=https://github.com/${{ github.repository }}"
-          LABELS="${LABELS},org.opencontainers.image.version=${{ steps.version.outputs.version }}"
-          LABELS="${LABELS},org.opencontainers.image.created=$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
-          LABELS="${LABELS},org.opencontainers.image.revision=${{ github.sha }}"
-          LABELS="${LABELS},org.opencontainers.image.url=https://github.com/${{ github.repository }}"
-          
-          echo "labels=${LABELS}" >> $GITHUB_OUTPUT
-
-      - name: Debug build info
-        run: |
-          echo "🔍 Build Debug Information:"
-          echo "Event name: ${{ github.event_name }}"
-          echo "Should push: ${{ github.event_name != 'pull_request' }}"
-          echo "FORCE PUSH: true (debugging)"
-          echo "Tags: ${{ steps.tags.outputs.tags }}"
-          echo "Platforms: linux/amd64,linux/arm64"
-          echo "Registry: ${{ env.REGISTRY }}"
-          echo "Image name: ${{ env.IMAGE_NAME }}"
-          
-      - name: Verify Docker login
-        if: github.event_name != 'pull_request'
-        run: |
-          echo "🔐 Testing Docker Hub authentication..."
-          docker info || echo "⚠️ Docker info failed"
-          echo "✅ Docker login appears successful"
-          
-      - name: Build and push Docker images
-        uses: docker/build-push-action@v5
+      - name: Build ${{ env.DOCKERFILE }} and publish
+        id: build
+        uses: docker/build-push-action@v6
         with:
           context: .
-          file: ./Dockerfile
-          platforms: linux/amd64,linux/arm64
-          # 🚨 强制推送，确保一定推送到 Docker Hub
-          push: true  # 强制推送，不管触发条件
+          file: ${{ env.DOCKERFILE }}
+          platforms: ${{ env.PLATFORMS }}
+          push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.tags.outputs.tags }}
-          labels: ${{ steps.labels.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-          # 添加构建参数以强制区分不同构建
+          no-cache: ${{ inputs.force_rebuild == true }}
+          cache-from: type=gha,scope=docker-${{ github.ref_name }}
+          cache-to: type=gha,mode=max,scope=docker-${{ github.ref_name }}
+          provenance: mode=max
+          sbom: true
+          labels: |
+            org.opencontainers.image.title=Telegram-115Bot
+            org.opencontainers.image.description=Telegram bot for 115 cloud storage management
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.url=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.version.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
           build-args: |
-            BUILDTIME=${{ steps.version.outputs.timestamp }}
-          # 添加详细输出
-          outputs: type=registry,push=true
-          
-      - name: Verify Docker Hub push success
-        run: |
-          echo "🔍 Verifying images were pushed to Docker Hub..."
-          echo "📋 Expected tags: ${{ steps.tags.outputs.tags }}"
-          
-          # 等待几秒让 Docker Hub 处理
-          sleep 10
-          
-          # 检查每个标签
-          for tag in $(echo "${{ steps.tags.outputs.tags }}" | tr ',' '\n'); do
-            echo ""
-            echo "🏷️ Checking tag: $tag"
-            echo "----------------------------------------"
-            
-            # 方法1: 使用 docker buildx imagetools inspect
-            if docker buildx imagetools inspect $tag; then
-              echo "✅ Tag $tag exists and supports multi-platform"
-            else
-              echo "❌ Failed to verify tag $tag"
-            fi
-            
-            # 方法2: 使用 Docker Hub API 检查
-            echo "🌐 Checking via Docker Hub API..."
-            IMAGE_NAME=$(echo $tag | cut -d':' -f1)
-            TAG_NAME=$(echo $tag | cut -d':' -f2)
-            API_URL="https://hub.docker.com/v2/repositories/${IMAGE_NAME}/tags/${TAG_NAME}/"
-            
-            if curl -f -s "$API_URL" > /dev/null; then
-              echo "✅ Tag $tag confirmed via API"
-              # 显示架构信息
-              curl -s "$API_URL" | jq -r '.images[]? | "  - \(.architecture)/\(.os)"' || echo "  - API response parsing failed"
-            else
-              echo "❌ Tag $tag not found via API"
-            fi
-          done
-          
-          echo ""
-          echo "🎯 推送验证完成！如果看到 ✅ 说明推送成功"
-          
-      - name: Build summary
+            BUILDTIME=${{ github.event.repository.updated_at }}
+
+      - name: Verify multi-platform manifests
         if: github.event_name != 'pull_request'
+        env:
+          TAGS: ${{ steps.tags.outputs.tags }}
+          EXPECTED_PLATFORMS: ${{ env.PLATFORMS }}
         run: |
-          echo "## 🐳 Docker Build Summary" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "### 📦 Built Images:" >> $GITHUB_STEP_SUMMARY
-          echo "- \`${{ env.IMAGE_NAME }}:latest\`" >> $GITHUB_STEP_SUMMARY
-          echo "- \`${{ env.IMAGE_NAME }}:beta\`" >> $GITHUB_STEP_SUMMARY  
-          echo "- \`${{ env.IMAGE_NAME }}:${{ steps.version.outputs.version }}\`" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "### 🏗️ Build Info:" >> $GITHUB_STEP_SUMMARY
-          echo "- **Version:** ${{ steps.version.outputs.version }}" >> $GITHUB_STEP_SUMMARY
-          echo "- **Version Source:** ${{ steps.version.outputs.version_source }}" >> $GITHUB_STEP_SUMMARY
-          echo "- **Platforms:** linux/amd64, linux/arm64" >> $GITHUB_STEP_SUMMARY
-          echo "- **Triggered by:** ${{ github.event_name }}" >> $GITHUB_STEP_SUMMARY
-          echo "- **Branch/Tag:** ${{ github.ref_name }}" >> $GITHUB_STEP_SUMMARY
-          echo "- **Commit SHA:** ${{ steps.version.outputs.short_sha }}" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "### 🚀 Usage:" >> $GITHUB_STEP_SUMMARY
-          echo "\`\`\`bash" >> $GITHUB_STEP_SUMMARY
-          echo "# Latest stable version" >> $GITHUB_STEP_SUMMARY
-          echo "docker pull ${{ env.IMAGE_NAME }}:latest" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "# Beta version" >> $GITHUB_STEP_SUMMARY
-          echo "docker pull ${{ env.IMAGE_NAME }}:beta" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "# Specific version" >> $GITHUB_STEP_SUMMARY
-          echo "docker pull ${{ env.IMAGE_NAME }}:${{ steps.version.outputs.version }}" >> $GITHUB_STEP_SUMMARY
-          echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
+          set -euo pipefail
+
+          IFS=',' read -ra tags <<< "${TAGS}"
+          IFS=',' read -ra expected_platforms <<< "${EXPECTED_PLATFORMS}"
+          for tag in "${tags[@]}"; do
+            echo "Inspecting ${tag}"
+            manifest="$(docker buildx imagetools inspect "${tag}" --format '{{json .Manifest}}')"
+            for platform in "${expected_platforms[@]}"; do
+              os="${platform%%/*}"
+              architecture="${platform#*/}"
+              if ! jq -e \
+                --arg os "${os}" \
+                --arg architecture "${architecture}" \
+                '.manifests | any(.platform.os == $os and .platform.architecture == $architecture)' \
+                <<< "${manifest}" >/dev/null; then
+                echo "::error::${tag} is missing ${platform}"
+                exit 1
+              fi
+            done
+          done
+
+      - name: Build summary
+        env:
+          TAGS: ${{ steps.tags.outputs.tags }}
+        run: |
+          {
+            echo "## Docker build summary"
+            echo ""
+            echo "- Version: \`${{ steps.version.outputs.version }}\`"
+            echo "- Version source: \`${{ steps.version.outputs.source }}\`"
+            echo "- Dockerfile: \`${DOCKERFILE}\`"
+            echo "- Platforms: \`${PLATFORMS}\`"
+            echo "- Digest: \`${{ steps.build.outputs.digest || 'PR build; not pushed' }}\`"
+            echo "- Pushed: \`${{ github.event_name != 'pull_request' }}\`"
+            echo ""
+            echo "### Tags"
+            tr ',' '\n' <<< "${TAGS}" | sed 's/^/- `/; s/$/`/'
+          } >> "${GITHUB_STEP_SUMMARY}"
 
       - name: Create GitHub Release
-        if: steps.version.outputs.should_release == 'true' && github.ref == 'refs/heads/main'
+        if: >-
+          github.event_name == 'push' &&
+          github.ref == 'refs/heads/main' &&
+          steps.version.outputs.source == 'update_md'
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          echo "🚀 Starting release process for version $VERSION..."
-          
-          # 1. 检查 Release 是否已存在
-          if gh release view "$VERSION" >/dev/null 2>&1; then
-            echo "⚠️ Release $VERSION already exists. Skipping creation."
-            echo "::warning::Release $VERSION already exists."
+          set -euo pipefail
+
+          if gh release view "${VERSION}" >/dev/null 2>&1; then
+            echo "Release ${VERSION} already exists; skipping."
             exit 0
           fi
-          
-          # 2. 准备 Release Note
-          # 去掉第一行标题，保留正文
-          tail -n +2 update.md > release_notes.md
-          
-          echo "📝 Release Notes:"
-          cat release_notes.md
-          
-          # 3. 创建 Release
-          # --target main: 基于 main 分支
-          # --title: 标题，通常是版本号
-          # --notes-file: 内容文件
-          echo "📦 Creating release $VERSION..."
-          gh release create "$VERSION" \
-            --title "$VERSION" \
-            --notes-file release_notes.md \
+
+          tail -n +2 update.md > release-notes.md
+          gh release create "${VERSION}" \
+            --title "${VERSION}" \
+            --notes-file release-notes.md \
             --target main
-            
-          echo "✅ Release $VERSION created successfully!"
-          echo "🔗 $(gh release view "$VERSION" --json url -q .url)"

@@ -5,6 +5,16 @@
 # 日志级别
 # debug|info|warning|error|critical
 log_level: info
+
+############################################Web控制台##################################
+# Web 控制台默认关闭；首次启用前请修改 username/password
+web_console:
+  enable: false
+  host: 0.0.0.0
+  port: 8000
+  username: admin
+  password: change_this_password
+
 ############################################Telegram设置##################################
 # bot token （必填）
 # 机器人唯一Token，如果没有@BotFather创建
@@ -84,8 +94,8 @@ category_folder:
 av_daily_update:
   # 是否开启日更功能
   enable: false
-  # 指定每天的同步时间(24h)建议设置为20:00
-  sync_time: "20:00"
+  # Cron 定时规则（分 时 日 月 星期）；每天20:00
+  cron: "0 20 * * *"
   # 离线到115的保存路径
   save_path: /AV/日更
   # 通知我
@@ -99,9 +109,10 @@ sehua_spider:
   # 是否开启涩花爬虫
   enable: false
   # 指定每天的同步时间(24h)建议设置为03:00
-  # 默认同步前一天的数据，建议3点开更，避开凌晨高峰
+  # 默认同步前一天的数据，建议3点启动，避开凌晨高峰
   # 如频繁触发CF盾，建议将时间改成白天，白天成功率高
-  sync_time: "03:00"
+  # Cron 定时规则（分 时 日 月 星期）；每天03:00
+  cron: "0 3 * * *"
   # BaseUrl
   # 涩花地址，建议填临时地址，速度快~
   # 留空默认永久地址 www.sehuatang.net; www.sehuatang.org

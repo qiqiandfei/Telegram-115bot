@@ -1,0 +1,9 @@
+.git
+.venv
+**/__pycache__
+**/*.pyc
+web/node_modules
+config
+tmp
+downloaded_files
+*.log

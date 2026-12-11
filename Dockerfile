@@ -41,9 +41,11 @@ RUN pip install --upgrade pip --no-cache-dir && \
     if [ "$(dpkg --print-architecture)" = "amd64" ]; then seleniumbase install chromedriver; fi
 
 ADD ./app .
+COPY ./web/dist /app/web/dist
 
 # 4. 设置路径
-ENV PYTHONPATH="/app:/app/utils:/app/core:/app/handlers:/app/.."
+ENV PYTHONPATH="/app:/app/utils:/app/core:/app/handlers:/app/.." \
+    WEB_DIST_DIR="/app/web/dist"
 
 # 5. 启动命令
 CMD ["python", "115bot.py"]

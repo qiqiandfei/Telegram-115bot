@@ -19,6 +19,8 @@ services:
       # 根据实际需要添加其他不需代理的地址
       # NO_PROXY: localhost,127.0.0.1,::1,chrome,flaresolverr
     image: qiqiandfei/115-bot:latest
+    ports:
+      - "8000:8000"  # 启用 web_console 后访问控制台；仍需修改管理员密码
     # 共享内存大小，防止浏览器崩溃，有条件可以多给点
     shm_size: "2gb"
     # 浏览器初始化失败时尝试打开此选项

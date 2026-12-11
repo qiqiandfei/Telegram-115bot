@@ -55,6 +55,28 @@
 - `/sync`    - 同步目录并创建软链
 - `/q`       - 取消当前会话
 
+### Web 控制台
+
+Web 控制台与机器人运行在同一个容器中，当前提供只读的资源总览、目录与时间汇总、任务状态、订阅状态和脱敏日志。
+
+1. 修改 `config/config.yaml`：
+
+```yaml
+web_console:
+  enable: true
+  host: 0.0.0.0
+  port: 8000
+  username: admin
+  password: your_strong_password
+```
+
+2. `docker-compose.yaml` 已映射 `8000:8000`，重启容器后访问 `http://服务器地址:8000`。
+3. 不要直接将控制台暴露到公网；建议仅在局域网使用或通过带认证的 HTTPS 反向代理访问。
+
+总览支持按最近 7 天、30 天、90 天、180 天、一年或全部时间查看资源，并可按日、周、月以及保存目录进行聚合。
+
+Web 操作和配置保存会写入“操作审计”。通过配置中心首次修改 Web 密码后，明文密码会转换为 PBKDF2 哈希；旧配置中的明文密码仍可登录并兼容。容器健康探针可访问免登录的 `/healthz`。
+
 ### 115 开放平台申请
 
 **强烈建议申请 115 开放平台以获得更好的使用体验！**
@@ -82,10 +104,15 @@ tg_api_id: 1122334
 tg_api_hash: 1yh3j4k9dsk0fj3jdufnwrhf62j1k33f
 ```
 **生成 user_session的方法**
-1. 修改create_tg_session_file.py中的 API_ID 和 API_HASH
-2. 运行脚本：python create_tg_session_file.py
-3. 按照提示输入手机号和验证码
-4. 将生成的 user_session.session 文件放到 config 目录
+1. 在 Web 控制台的“配置中心”填写 `tg_api_id` 和 `tg_api_hash`
+2. 重启服务后打开“Telegram 登录”
+3. 输入国际格式手机号并获取 Telegram 验证码
+4. 如果账号开启两步验证，再输入两步验证密码
+5. 登录成功后重启容器，使新的 `config/user_session.session` 生效
+
+Web 流程只在验证全部成功后覆盖 Session；取消或验证失败不会破坏现有文件。也可以继续使用 `create_tg_session_file.py` 作为离线备用方式。
+
+在“Telegram 登录”页面可以手动检查 Session 有效性。服务启动时也会自动异步检查一次，检查结果缓存 24 小时；视频下载发现未授权时会立即将状态标记为失效。网络或代理故障只显示“检查失败”，不会删除现有 Session。
 
 > **注意**：如果不配置此步骤，机器人仍可正常运行，只是无法处理超过 20MB 的视频文件。
 

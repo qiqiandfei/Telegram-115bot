@@ -8,7 +8,7 @@ import time
 import re
 from app.utils.message_queue import add_task_to_queue
 import urllib3
-from offline_task_retry import av_daily_offline
+from app.core.offline_task_retry import av_daily_offline
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 

@@ -12,6 +12,7 @@ from telegram.helpers import escape_markdown
 
 # 导入init模块（此时__init__.py已经设置了模块路径）
 import init
+from app.version import get_version as get_app_version
 
 from app.utils.message_queue import add_task_to_queue, queue_worker
 from app.handlers.auth_handler import register_auth_handlers
@@ -25,10 +26,11 @@ from app.handlers.offline_task_handler import register_offline_task_handlers
 from app.handlers.aria2_handler import register_aria2_handlers
 from app.handlers.crawl_handler import register_crawl_handlers
 from app.handlers.rss_handler import register_rss_handlers
+from app.web.server import start_web_console_in_thread
 
 
 def get_version(md_format=False):
-    version = "v3.4.8"
+    version = get_app_version()
     if md_format:
         return escape_markdown(version, version=2)
     return version
@@ -202,6 +204,7 @@ def build_bot_request():
 
 if __name__ == '__main__':
     init.init()
+    start_web_console_in_thread()
     # 启动消息队列
     message_thread = threading.Thread(target=start_async_loop, daemon=True)
     message_thread.start()

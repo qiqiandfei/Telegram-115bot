@@ -72,6 +72,7 @@ APP = "/app"
 CONFIG = "/config"
 # Temp path
 TEMP = "/tmp"
+POSTER_CACHE = "/config/posters"
 IMAGE_PATH = "/app/images"
 
 def _get_system_chrome_version():
@@ -107,6 +108,7 @@ if debug_mode:
     APP = "app"
     CONFIG = "config"
     TEMP = "tmp"
+    POSTER_CACHE = "config/posters"
     IMAGE_PATH = "app/images"
 
 
@@ -259,6 +261,8 @@ def initialize_tg_usr_client():
 
         tg_user_client = TelegramClient(**client_params)
         logger.info(f"Telegram User Client 初始化成功，session路径: {TG_SESSION_FILE}")
+        from app.web.services.telegram_session import schedule_telegram_session_check
+        schedule_telegram_session_check()
         return True
         
     except Exception as e:

@@ -1,24 +1,30 @@
 #!/bin/bash
+set -e
 
-# 构建基础镜像
-echo "Building base image..."
-docker build -f Dockerfile.base -t 115bot:base .
-
-# 检查基础镜像构建结果
-if [ $? -ne 0 ]; then
-    echo "Base image build failed!"
-    exit 1
+force_frontend=false
+if [ "${1:-}" = "--force" ] || [ "${1:-}" = "-f" ]; then
+    force_frontend=true
 fi
 
-# 构建应用镜像
+frontend_needs_build=false
+if [ ! -f web/dist/index.html ]; then
+    frontend_needs_build=true
+elif find web/src web/index.html web/package.json web/package-lock.json -type f -newer web/dist/index.html -print -quit | grep -q .; then
+    frontend_needs_build=true
+fi
+
+if [ "$force_frontend" = true ] || [ "$frontend_needs_build" = true ]; then
+    echo "Building latest frontend..."
+    (
+        cd web
+        npm run build
+    )
+else
+    echo "Frontend is current, reusing web/dist..."
+fi
+
 echo "Building application image..."
-docker build -f Dockerfile -t 115bot:latest .
-
-# 检查应用镜像构建结果
-if [ $? -ne 0 ]; then
-    echo "Application image build failed!"
-    exit 1
-fi
+docker build -f Dockerfile -t qiqiandfei/115bot:v3.5.0-beta .
 
 echo "Build completed successfully!"
 

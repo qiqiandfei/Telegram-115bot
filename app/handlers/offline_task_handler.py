@@ -333,31 +333,12 @@ async def handle_manual_offline_decision(update: Update, context: ContextTypes.D
         return
 
     if action == "mr":
-        with SqlLiteLib() as sqlite:
-            sqlite.execute_sql(
-                """
-                UPDATE offline_submission
-                SET retry_count = 0,
-                    needs_manual = 0,
-                    next_retry_at = NULL,
-                    notified_at = NULL
-                WHERE magnet = ?
-                """,
-                (magnet,),
-            )
+        from app.core.offline_submission_control import update_manual_submissions
+        update_manual_submissions("retry", [magnet])
         message = "已重置任务，将在下一次定时任务中重新提交。"
     else:
-        with SqlLiteLib() as sqlite:
-            sqlite.execute_sql(
-                """
-                UPDATE offline_submission
-                SET needs_manual = -1,
-                    next_retry_at = NULL,
-                    notified_at = datetime('now')
-                WHERE magnet = ?
-                """,
-                (magnet,),
-            )
+        from app.core.offline_submission_control import update_manual_submissions
+        update_manual_submissions("ignore", [magnet])
         message = "已忽略任务，后续不会再自动提交或扣额度。"
     await query.answer(message, show_alert=False)
     await _render_retry_list(query, page)
@@ -421,57 +402,13 @@ async def handle_bulk_offline_action(update: Update, context: ContextTypes.DEFAU
         await _render_retry_list(query, page)
         return
 
+    from app.core.offline_submission_control import update_manual_submissions
+
     if action == "retry":
-        with SqlLiteLib() as sqlite:
-            if magnets is None:
-                sqlite.execute_sql(
-                    """
-                    UPDATE offline_submission
-                    SET retry_count = 0,
-                        needs_manual = 0,
-                        next_retry_at = NULL,
-                        notified_at = NULL
-                    WHERE needs_manual = 1
-                    """
-                )
-            else:
-                placeholders = ", ".join("?" for _ in magnets)
-                sqlite.execute_sql(
-                    f"""
-                    UPDATE offline_submission
-                    SET retry_count = 0,
-                        needs_manual = 0,
-                        next_retry_at = NULL,
-                        notified_at = NULL
-                    WHERE needs_manual = 1 AND magnet IN ({placeholders})
-                    """,
-                    tuple(magnets),
-                )
+        update_manual_submissions("retry", magnets)
         message = f"已重置 {count} 个任务，将在下一次定时任务重新提交。"
     else:
-        with SqlLiteLib() as sqlite:
-            if magnets is None:
-                sqlite.execute_sql(
-                    """
-                    UPDATE offline_submission
-                    SET needs_manual = -1,
-                        next_retry_at = NULL,
-                        notified_at = datetime('now')
-                    WHERE needs_manual = 1
-                    """
-                )
-            else:
-                placeholders = ", ".join("?" for _ in magnets)
-                sqlite.execute_sql(
-                    f"""
-                    UPDATE offline_submission
-                    SET needs_manual = -1,
-                        next_retry_at = NULL,
-                        notified_at = datetime('now')
-                    WHERE needs_manual = 1 AND magnet IN ({placeholders})
-                    """,
-                    tuple(magnets),
-                )
+        update_manual_submissions("ignore", magnets)
         message = f"已忽略 {count} 个任务，后续不会自动提交或扣额。"
     await query.answer(message, show_alert=False)
     await _render_retry_list(query, page)

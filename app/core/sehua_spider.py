@@ -249,7 +249,7 @@ async def section_spider(section_name, date):
         init.logger.info(f"没有找到 {section_name} 在 {date} 的更新内容")
         return
     
-    successful_count = 0
+    inserted_count = 0
     failed_count = 0
     
     results = []
@@ -292,7 +292,6 @@ async def section_spider(section_name, date):
                         if result and result.get('title'):
                             init.logger.debug(f"成功解析: {result.get('title', 'Unknown')}")
                             results.append(result)
-                            successful_count += 1
                         else:
                             init.logger.debug(f"解析失败，内容为空")
                         success = True
@@ -317,13 +316,13 @@ async def section_spider(section_name, date):
         
         # 写入数据库
         if results:
-            save_sehua2db(results)   
+            inserted_count = save_sehua2db(results)
             results.clear()
        
     except Exception as e:
         init.logger.warn(f"爬虫过程中发生严重错误: {str(e)}")
     finally:
-        init.logger.info(f"本次爬取结束 - 成功: {successful_count}, 失败: {failed_count}")
+        init.logger.info(f"本次爬取结束 - 成功: {inserted_count}, 失败: {failed_count}")
         # 注意：这里不关闭浏览器，保持cookie
             
 async def parse_topic(section_name, html, url, date):
@@ -658,7 +657,7 @@ def save_sehua2db(results):
     max_allow = check_quota(len(results))
     if max_allow <= 0:
         init.logger.warn("当前离线配额不足，跳过入库")
-        return
+        return 0
     if max_allow < len(results):
         init.logger.warn(f"当前离线配额不足，只允许入库 {max_allow} 条记录")
         results = results[:max_allow]
@@ -729,6 +728,8 @@ def save_sehua2db(results):
             init.logger.info(f"涩花[{results[0].get('section_name')}]版块，[{results[0].get('publish_date')}]日，[{insert_count}]条数据入库成功!")
     except Exception as e:
         init.logger.error(f"保存涩花数据到数据库时出错: {str(e)}")
+        return 0
+    return insert_count
         
         
 def is_title_allowed(section_name, title):

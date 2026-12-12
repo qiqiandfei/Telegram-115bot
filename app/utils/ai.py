@@ -122,6 +122,34 @@ def get_movie_tmdb_name_with_ai(movie_desc):
         return None
 
 
+def get_series_tmdb_name_with_ai(series_desc):
+    if not check_ai_api_available():
+        return None
+
+    tip_words = f"""你是影视资料整理助手。请根据资源名称识别电视剧或剧集名称。
+忽略分辨率、编码、来源、语言和发布组信息。
+如果 TMDB 将续作作为独立条目（例如《蓝色星球2》），必须保留“2”、罗马数字 II 或对应续作标题，不能只返回前作名称。
+仅输出 TMDB 上最常用的中文剧名；若无法确定，返回空字符串。
+只输出 JSON，不要 Markdown，格式为：{{"name":"完整剧名"}}
+资源名称："{series_desc}"
+"""
+    try:
+        result = chat_completion(tip_words, temperature=0)
+        content = None
+        if isinstance(result, dict) and result.get("content"):
+            content = result["content"][0].get("text", "")
+        elif isinstance(result, dict) and result.get("choices"):
+            content = result["choices"][0]["message"]["content"]
+        if not content:
+            return None
+        content = content.replace("```json", "").replace("```", "").strip()
+        parsed = json.loads(content)
+        return parsed.get("name") or None
+    except (AttributeError, IndexError, KeyError, TypeError, json.JSONDecodeError) as error:
+        init.logger.warn(f"解析剧集AI识别结果失败: {error}")
+        return None
+
+
 if __name__ == "__main__":
     init.init_log()
     init.load_yaml_config()

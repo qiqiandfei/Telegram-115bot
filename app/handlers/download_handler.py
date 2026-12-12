@@ -9,7 +9,7 @@ import init
 import re
 import time
 from pathlib import Path
-from app.utils.cover_capture import get_movie_cover_by_api
+from app.utils.cover_capture import get_movie_cover_by_api, get_series_cover_by_api
 from app.utils.message_queue import add_task_to_queue
 from app.utils.ai import get_movie_tmdb_name_with_ai
 import requests
@@ -20,11 +20,20 @@ from telegram.warnings import PTBUserWarning
 from app.utils.sqlitelib import *
 from concurrent.futures import ThreadPoolExecutor
 from app.core.open_115 import RenameFailedError
+from app.core.series_organizer import (
+    build_series_plan,
+    infer_series_name,
+    list_video_files,
+    organize_series,
+    parse_episode_numbers_input,
+    parse_season,
+)
 from app.utils.save_path_policy import should_use_previous_save_path
+from app.utils.ai import get_series_tmdb_name_with_ai
 
 filterwarnings(action="ignore", message=r".*CallbackQueryHandler", category=PTBUserWarning)
 
-SELECT_MAIN_CATEGORY, SELECT_SUB_CATEGORY = range(10, 12)
+SELECT_MAIN_CATEGORY, SELECT_SUB_CATEGORY, SELECT_SEASON = range(10, 13)
 
 # 全局线程池，用于处理下载任务
 download_executor = ThreadPoolExecutor(max_workers=5, thread_name_prefix="Movie_Download")
@@ -38,6 +47,66 @@ class DownloadUrlType(Enum):
     
     def __str__(self):
         return self.value
+
+
+def _find_category(category_name):
+    return next(
+        (
+            category
+            for category in init.bot_config.get("category_folder", [])
+            if category.get("name") == category_name
+        ),
+        None,
+    )
+
+
+def _find_category_by_path(save_path):
+    for category in init.bot_config.get("category_folder", []):
+        if any(item.get("path") == save_path for item in category.get("path_map", [])):
+            return category
+    return None
+
+
+def _category_media_type(category):
+    if not category:
+        return "movie"
+    media_type = str(category.get("media_type") or "movie").strip().lower()
+    return media_type if media_type in {"movie", "series", "other"} else "movie"
+
+
+async def _ask_for_series_season(update):
+    keyboard = [
+        [
+            InlineKeyboardButton("S01 / 无季编号", callback_data="season_1"),
+            InlineKeyboardButton("S02", callback_data="season_2"),
+            InlineKeyboardButton("S03", callback_data="season_3"),
+        ],
+        [InlineKeyboardButton("S00 特别篇", callback_data="season_0")],
+        [InlineKeyboardButton("其他季度（输入数字）", callback_data="season_custom")],
+        [InlineKeyboardButton("取消", callback_data="season_cancel")],
+    ]
+    text = (
+        "📺 已选择剧集。\n"
+        "请确认这一批资源属于哪一季：\n\n"
+        "如果是没有季编号的国产剧，请选择“S01 / 无季编号”，"
+        "默认使用 S01 以兼容媒体库。"
+    )
+    if update.callback_query:
+        await update.callback_query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(keyboard))
+    else:
+        await update.message.reply_text(text, reply_markup=InlineKeyboardMarkup(keyboard))
+    return SELECT_SEASON
+
+
+def _submit_download(link, save_path, user_id, *, media_type="movie", season=None):
+    download_executor.submit(
+        download_task,
+        link,
+        save_path,
+        user_id,
+        media_type,
+        season,
+    )
 
 
 async def start_d_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -57,10 +126,16 @@ async def start_d_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["dl_url_type"] = dl_url_type
     last_save_path = getattr(init, "bot_session", {}).get("movie_last_save")
     if should_use_previous_save_path(last_save_path):
+        category = _find_category_by_path(last_save_path)
+        media_type = _category_media_type(category)
+        context.user_data["selected_path"] = last_save_path
+        context.user_data["media_type"] = media_type
+        if media_type == "series":
+            return await _ask_for_series_season(update)
         await update.message.reply_text(
             f"✅ 已为您添加到下载队列！\n保存路径: {last_save_path}\n请稍后~"
         )
-        download_executor.submit(download_task, magnet_link, last_save_path, usr_id)
+        _submit_download(magnet_link, last_save_path, usr_id)
         return ConversationHandler.END
 
     # 显示主分类（电影/剧集）
@@ -93,25 +168,27 @@ async def select_main_category(update: Update, context: ContextTypes.DEFAULT_TYP
                 last_save_path = init.bot_session["movie_last_save"]
                 link = context.user_data["link"]
                 user_id = update.effective_user.id
-                
+                category = _find_category_by_path(last_save_path)
+                media_type = _category_media_type(category)
+                context.user_data["selected_path"] = last_save_path
+                context.user_data["media_type"] = media_type
+                if media_type == "series":
+                    return await _ask_for_series_season(update)
                 await query.edit_message_text("✅ 已为您添加到下载队列！\n请稍后~")
-                
-                # 使用全局线程池异步执行下载任务
-                download_executor.submit(download_task, link, last_save_path, user_id)
+                _submit_download(link, last_save_path, user_id)
                 return ConversationHandler.END
             else:
                 await query.edit_message_text("❌ 未找到最后一次保存路径，请重新选择分类")
                 return ConversationHandler.END
         else:
             context.user_data["selected_main_category"] = query_data
-            matched = [
-                item['path_map'] for item in init.bot_config["category_folder"] if item['name'] == query_data
-            ]
-            if not matched:
+            category = _find_category(query_data)
+            if not category:
                 init.logger.error(f"未在category_folder中找到匹配项: query_data={query_data!r}, 可用name={[item.get('name') for item in init.bot_config['category_folder']]}")
                 await query.edit_message_text("❌ 未找到对应的分类配置，请检查config.yaml后重试！")
                 return ConversationHandler.END
-            sub_categories = matched[0]
+            context.user_data["media_type"] = _category_media_type(category)
+            sub_categories = category.get("path_map", [])
 
             # 创建子分类按钮
             keyboard = [
@@ -144,18 +221,82 @@ async def select_sub_category(update: Update, context: ContextTypes.DEFAULT_TYPE
             init.bot_session = {}
         init.bot_session['movie_last_save'] = selected_path
         link = context.user_data["link"]
-        selected_main_category = context.user_data["selected_main_category"]
         user_id = update.effective_user.id
-        
+        media_type = context.user_data.get("media_type", "movie")
+        context.user_data["selected_path"] = selected_path
+        if media_type == "series":
+            return await _ask_for_series_season(update)
+
         await query.edit_message_text("✅ 已为您添加到下载队列！\n请稍后~")
-        
-        # 使用全局线程池异步执行下载任务
-        download_executor.submit(download_task, link, selected_path, user_id)
+        _submit_download(link, selected_path, user_id, media_type=media_type)
         return ConversationHandler.END
     except Exception as e:
         init.logger.error(f"select_sub_category 处理失败: {e}", exc_info=True)
         await query.edit_message_text("❌ 处理保存目录时出错，请重新发送磁力链接！")
         return ConversationHandler.END
+
+
+async def _submit_series_download(update: Update, context: ContextTypes.DEFAULT_TYPE, season: int):
+    selected_path = context.user_data.get("selected_path")
+    link = context.user_data.get("link")
+    if not selected_path or not link:
+        await update.effective_message.edit_text("❌ 任务信息已过期，请重新发送磁力链接。")
+        return ConversationHandler.END
+    await update.effective_message.edit_text(
+        f"✅ 已为您添加到下载队列！\n"
+        f"保存路径: {selected_path}\n季度: S{season:02d}\n请稍后~"
+    )
+    _submit_download(
+        link,
+        selected_path,
+        update.effective_user.id,
+        media_type="series",
+        season=season,
+    )
+    return ConversationHandler.END
+
+
+async def select_series_season_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    value = query.data.removeprefix("season_")
+    if value == "cancel":
+        return await quit_conversation(update, context)
+    if value == "custom":
+        await query.edit_message_text(
+            "📝 请输入季度编号，例如 `3`、`S03`；特别篇请输入 `0`。",
+            parse_mode="Markdown",
+        )
+        return SELECT_SEASON
+    season = parse_season(value)
+    if season is None:
+        await query.edit_message_text("❌ 季度编号无效，请输入 0-999 的数字。")
+        return SELECT_SEASON
+    return await _submit_series_download(update, context, season)
+
+
+async def select_series_season_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    season = parse_season(update.message.text)
+    if season is None:
+        await update.message.reply_text("❌ 季度编号无效，请输入 0-999，例如 3 或 S03。")
+        return SELECT_SEASON
+    selected_path = context.user_data.get("selected_path")
+    link = context.user_data.get("link")
+    if not selected_path or not link:
+        await update.message.reply_text("❌ 任务信息已过期，请重新发送磁力链接。")
+        return ConversationHandler.END
+    await update.message.reply_text(
+        f"✅ 已为您添加到下载队列！\n"
+        f"保存路径: {selected_path}\n季度: S{season:02d}\n请稍后~"
+    )
+    _submit_download(
+        link,
+        selected_path,
+        update.effective_user.id,
+        media_type="series",
+        season=season,
+    )
+    return ConversationHandler.END
 
 
 async def handle_retry_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -331,7 +472,7 @@ def save_failed_download_to_db(title, magnet, save_path):
         raise str(e)
     
     
-def download_task(link, selected_path, user_id):
+def download_task(link, selected_path, user_id, media_type="movie", season=None):
     """异步下载任务"""
     from app.utils.message_queue import add_task_to_queue
     info_hash = ""
@@ -371,13 +512,42 @@ def download_task(link, selected_path, user_id):
             
             init.pending_tasks[task_id] = {
                 "user_id": user_id,
-                "action": "manual_rename", 
+                "action": "manual_rename",
+                "media_type": media_type,
+                "season": season,
                 "final_path": final_path,
                 "resource_name": resource_name,
                 "selected_path": selected_path,
                 "link": link,
                 "add2retry": False
             }
+
+            if media_type == "series":
+                files = list_video_files(init.openapi_115, final_path)
+                if not files:
+                    raise RuntimeError("离线目录中没有找到可整理的视频文件")
+                series_name = (
+                    get_series_tmdb_name_with_ai(resource_name)
+                    or infer_series_name(resource_name)
+                )
+                series_plan = build_series_plan(series_name, season, files)
+                init.pending_tasks[task_id].update(
+                    {
+                        "action": "series_review",
+                        "series_name": series_plan.series_name,
+                        "season": series_plan.season,
+                        "files": files,
+                        "episodes": [item.episode_numbers for item in series_plan.files],
+                    }
+                )
+                message = _series_preview_message(init.pending_tasks[task_id])
+                add_task_to_queue(
+                    user_id,
+                    None,
+                    message=_series_queue_message(message),
+                    keyboard=_series_review_keyboard(task_id),
+                )
+                return
             
             # 发送下载成功通知，包含选择按钮
             keyboard = [
@@ -408,6 +578,8 @@ def download_task(link, selected_path, user_id):
             init.pending_tasks[retry_task_id] = {
                 "user_id": user_id,
                 "action": "retry_download",
+                "media_type": media_type,
+                "season": season,
                 "selected_path": selected_path,
                 "resource_name": resource_name,
                 "link": link,
@@ -433,6 +605,256 @@ def download_task(link, selected_path, user_id):
         init.openapi_115.del_offline_task(info_hash, del_source_file=0)
 
 
+def _series_preview_message(task_data):
+    plan = build_series_plan(
+        task_data["series_name"],
+        task_data["season"],
+        task_data["files"],
+        task_data["episodes"],
+    )
+    lines = [
+        "📺 剧集识别结果",
+        "",
+        f"剧名：{plan.series_name}",
+        f"季度：S{plan.season:02d}",
+        f"目标目录：{Path(task_data['selected_path']) / plan.series_name / f'Season {plan.season:02d}'}",
+        "",
+        "文件处理预览：",
+    ]
+    for item in plan.files:
+        status = "✅" if item.episode_numbers else "❓"
+        lines.append(f"{status} {item.source_name}")
+        lines.append(f"   → {item.target_name}")
+    if any(not item.episode_numbers for item in plan.files):
+        lines.extend(["", "⚠️ 仍有文件未识别集数，请先修改集数映射。"])
+    return "\n".join(lines)
+
+
+def _series_queue_message(message):
+    return escape_markdown(str(message), version=2)
+
+
+def _series_success_message(plan, result, series_info):
+    lines = [
+        "✅ 剧集整理完成！",
+        f"剧名：{series_info['series_name'] or plan.series_name}",
+        f"季度：S{plan.season:02d}",
+    ]
+    if series_info["brief"]:
+        brief = " ".join(series_info["brief"].split())
+        lines.extend(["", f"简介：{brief[:500]}"])
+    else:
+        lines.extend(["", "简介：暂无"])
+    lines.extend(
+        [
+            "",
+            f"目录：{result['season_path']}",
+            f"新增：{len(result['created'])} 个文件",
+        ]
+    )
+    if result["skipped"]:
+        lines.append(f"已存在并跳过：{len(result['skipped'])} 个文件")
+        lines.extend(f"  - {name}" for name in result["skipped"])
+    return "\n".join(lines)
+
+
+def _series_review_keyboard(task_id):
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("确认整理", callback_data=f"series_confirm_{task_id}")],
+            [InlineKeyboardButton("修改识别", callback_data=f"series_edit_{task_id}")],
+            [InlineKeyboardButton("取消", callback_data=f"cancel_{task_id}")],
+        ]
+    )
+
+
+def _series_edit_keyboard(task_id):
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("修改剧名", callback_data=f"series_field_name_{task_id}")],
+            [InlineKeyboardButton("修改季度", callback_data=f"series_field_season_{task_id}")],
+            [InlineKeyboardButton("修改集数映射", callback_data=f"series_field_episodes_{task_id}")],
+            [InlineKeyboardButton("返回识别结果", callback_data=f"series_back_{task_id}")],
+        ]
+    )
+
+
+def _get_pending_task(task_id):
+    return getattr(init, "pending_tasks", {}).get(task_id)
+
+
+async def handle_series_review_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    data = query.data
+
+    if data.startswith("series_confirm_"):
+        task_id = data.removeprefix("series_confirm_")
+        task_data = _get_pending_task(task_id)
+        if not task_data:
+            await query.edit_message_text("❌ 任务已过期，请重新下载。")
+            return
+        try:
+            build_series_plan(
+                task_data["series_name"],
+                task_data["season"],
+                task_data["files"],
+                task_data["episodes"],
+            )
+            if any(not numbers for numbers in task_data["episodes"]):
+                raise ValueError("仍有文件未识别集数")
+        except ValueError as error:
+            await query.edit_message_text(
+                f"❌ {_safe_callback_text(error)}，请点击“修改识别”补齐后再确认。",
+                reply_markup=_series_edit_keyboard(task_id),
+            )
+            return
+        del init.pending_tasks[task_id]
+        await query.edit_message_text("⏳ 已加入剧集整理队列，请稍后确认结果。")
+        download_executor.submit(_organize_series_task, task_data, task_id)
+        return
+
+    if data.startswith("series_edit_"):
+        task_id = data.removeprefix("series_edit_")
+        task_data = _get_pending_task(task_id)
+        if not task_data:
+            await query.edit_message_text("❌ 任务已过期，请重新下载。")
+            return
+        await query.edit_message_text(
+            _series_preview_message(task_data),
+            reply_markup=_series_edit_keyboard(task_id),
+        )
+        return
+
+    if data.startswith("series_back_"):
+        task_id = data.removeprefix("series_back_")
+        task_data = _get_pending_task(task_id)
+        if not task_data:
+            await query.edit_message_text("❌ 任务已过期，请重新下载。")
+            return
+        context.user_data.pop("series_edit_data", None)
+        await query.edit_message_text(
+            _series_preview_message(task_data),
+            reply_markup=_series_review_keyboard(task_id),
+        )
+        return
+
+    field, task_id = data.removeprefix("series_field_").split("_", 1)
+    task_data = _get_pending_task(task_id)
+    if not task_data:
+        await query.edit_message_text("❌ 任务已过期，请重新下载。")
+        return
+    context.user_data.pop("rename_data", None)
+    context.user_data["series_edit_data"] = {"field": field, "task_id": task_id}
+    if field == "name":
+        await query.edit_message_text(
+            f"当前剧名：`{task_data['series_name']}`\n\n"
+            "请直接回复新的标准剧名；已有剧集请复制现有目录名称。",
+            parse_mode="Markdown",
+        )
+    elif field == "season":
+        await query.edit_message_text(
+            f"当前季度：`S{task_data['season']:02d}`\n\n"
+            "请输入季度编号，例如 3、S03；特别篇请输入 0。",
+            parse_mode="Markdown",
+        )
+    else:
+        lines = [
+            "📝 请回复每个文件的集数映射。",
+            "",
+            "可以输入顺序列表：E05, E06",
+            "也可以指定序号：1: E05",
+            "",
+            "当前文件：",
+        ]
+        lines.extend(
+            f"{index}. {Path(filename).name}"
+            for index, filename in enumerate(task_data["files"], 1)
+        )
+        await query.edit_message_text("\n".join(lines))
+
+
+async def handle_series_edit_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    edit_data = context.user_data.get("series_edit_data")
+    if not edit_data:
+        return
+    task_id = edit_data["task_id"]
+    task_data = _get_pending_task(task_id)
+    if not task_data:
+        context.user_data.pop("series_edit_data", None)
+        await update.message.reply_text("❌ 任务已过期，请重新下载。")
+        return
+
+    field = edit_data["field"]
+    value = update.message.text.strip()
+    try:
+        if field == "name":
+            series_name = infer_series_name(value) if not value else value
+            build_series_plan(series_name, task_data["season"], [])
+            task_data["series_name"] = series_name
+        elif field == "season":
+            season = parse_season(value)
+            if season is None:
+                raise ValueError("季度编号无效")
+            task_data["season"] = season
+        else:
+            episodes = parse_episode_numbers_input(value, len(task_data["files"]))
+            if episodes is None:
+                raise ValueError(
+                    f"请输入 {len(task_data['files'])} 个集数，可使用逗号分隔"
+                )
+            task_data["episodes"] = episodes
+    except ValueError as error:
+        await update.message.reply_text(f"❌ {_safe_callback_text(error)}")
+        return
+
+    context.user_data.pop("series_edit_data", None)
+    await update.message.reply_text(
+        _series_preview_message(task_data),
+        reply_markup=_series_review_keyboard(task_id),
+    )
+
+
+def _organize_series_task(task_data, task_id):
+    try:
+        plan = build_series_plan(
+            task_data["series_name"],
+            task_data["season"],
+            task_data["files"],
+            task_data["episodes"],
+        )
+        result = organize_series(
+            init.openapi_115,
+            task_data["final_path"],
+            task_data["selected_path"],
+            plan,
+        )
+        create_strm_file(result["season_path"], result["created"])
+        notice_emby_scan_library(result["season_path"])
+        series_info = get_series_cover_by_api(
+            plan.series_name,
+            plan.season,
+            task_data.get("resource_name", ""),
+        )
+        message = _series_success_message(plan, result, series_info)
+        add_task_to_queue(
+            task_data["user_id"],
+            series_info["post_url"] or None,
+            _series_queue_message(message),
+        )
+    except Exception as error:
+        init.logger.error(f"剧集整理失败[{task_id}]: {error}", exc_info=True)
+        add_task_to_queue(
+            task_data["user_id"],
+            f"{init.IMAGE_PATH}/male023.png",
+            _series_queue_message(f"❌ 剧集整理失败：{error}"),
+        )
+
+
+def _safe_callback_text(value):
+    return str(value).replace("`", "").replace("*", "")[:500]
+
+
 async def handle_manual_rename_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """处理手动重命名的回调"""
     query = update.callback_query
@@ -447,6 +869,7 @@ async def handle_manual_rename_callback(update: Update, context: ContextTypes.DE
             task_data = init.pending_tasks[task_id]
             
             # 将数据保存到用户上下文中（用于后续的重命名操作）
+            context.user_data.pop("series_edit_data", None)
             context.user_data["rename_data"] = task_data
 
             await query.edit_message_text(f"`{task_data['resource_name']}`\n\n📝 请直接回复TMDB标准名称进行重命名：\n\\(点击资源名称自动复制\\)", parse_mode='MarkdownV2')
@@ -606,8 +1029,15 @@ async def handle_manual_rename(update: Update, context: ContextTypes.DEFAULT_TYP
         )
         # 出错时也清除数据，结束当前操作
         context.user_data.pop("rename_data", None)
-        
-        
+
+
+async def handle_download_edit_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if "series_edit_data" in context.user_data:
+        return await handle_series_edit_input(update, context)
+    if "rename_data" in context.user_data:
+        return await handle_manual_rename(update, context)
+
+
 def get_movie_notice(movie_info: dict, new_final_path: str, new_resource_name: str) -> str:
     is_noticed = notice_emby_scan_library(new_final_path)
 
@@ -672,7 +1102,11 @@ def register_download_handlers(application):
         ],
         states={
             SELECT_MAIN_CATEGORY: [CallbackQueryHandler(select_main_category)],
-            SELECT_SUB_CATEGORY: [CallbackQueryHandler(select_sub_category)]
+            SELECT_SUB_CATEGORY: [CallbackQueryHandler(select_sub_category)],
+            SELECT_SEASON: [
+                CallbackQueryHandler(select_series_season_callback, pattern=r"^season_"),
+                MessageHandler(filters.TEXT & ~filters.COMMAND, select_series_season_text),
+            ],
         },
         fallbacks=[CommandHandler("q", quit_conversation)],
     )
@@ -683,9 +1117,19 @@ def register_download_handlers(application):
     application.add_handler(CallbackQueryHandler(handle_retry_callback, pattern=r"^retry_"))
     application.add_handler(CallbackQueryHandler(handle_cancel_callback, pattern=r"^cancel_"))
     application.add_handler(CallbackQueryHandler(handle_download_failure, pattern=r"^cancel_download$"))
+    application.add_handler(
+        CallbackQueryHandler(handle_series_review_callback, pattern=r"^series_")
+    )
     
-    application.add_handler(MessageHandler(
-        filters.TEXT & ~filters.COMMAND & ~filters.Regex(r'^(magnet:|ed2k://|ED2K://|thunder://|http://|https://)'), 
-        handle_manual_rename
-    ), group=1)
+    application.add_handler(
+        MessageHandler(
+            filters.TEXT
+            & ~filters.COMMAND
+            & ~filters.Regex(
+                r"^(magnet:|ed2k://|ED2K://|thunder://|http://|https://)"
+            ),
+            handle_download_edit_input,
+        ),
+        group=1,
+    )
     init.logger.info("✅ Downloader处理器已注册")

@@ -18,6 +18,12 @@ from app.version import get_version
 from app.web.auth import _sign, _verify, validate_credentials
 from app.web.security import redact_text
 from app.web.services.dashboard import get_dashboard_summary, get_task_detail
+from app.web.services.sehua_data import (
+    build_sehua_export_filename,
+    get_sehua_data,
+    get_sehua_filter_options,
+    iter_sehua_magnets,
+)
 from app.core.offline_submission_control import update_manual_submissions
 from app.web.services import operations
 from app.web.services.config_center import (
@@ -115,10 +121,44 @@ class WebConsoleServiceTest(unittest.TestCase):
                     completed_at DATETIME,
                     created_at DATETIME
                 );
+                CREATE TABLE offline_submission_archive (
+                    magnet TEXT PRIMARY KEY,
+                    title TEXT,
+                    save_path TEXT,
+                    info_hash TEXT,
+                    first_seen_at DATETIME,
+                    last_seen_at DATETIME,
+                    next_retry_at DATETIME,
+                    retry_count INTEGER DEFAULT 0,
+                    last_status INTEGER,
+                    needs_manual TINYINT DEFAULT -1,
+                    notified_at DATETIME,
+                    completed_at DATETIME,
+                    created_at DATETIME,
+                    archived_at DATETIME NOT NULL,
+                    archived_by TEXT,
+                    archive_reason TEXT
+                );
                 CREATE TABLE javbus (
                     id INTEGER PRIMARY KEY,
                     title TEXT,
                     magnet TEXT,
+                    save_path TEXT,
+                    is_download TINYINT DEFAULT 0,
+                    created_at DATETIME
+                );
+                CREATE TABLE sehua_data (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    section_name TEXT,
+                    av_number TEXT,
+                    title TEXT,
+                    movie_type TEXT,
+                    size TEXT,
+                    magnet TEXT,
+                    post_url TEXT,
+                    publish_date DATETIME,
+                    pub_url TEXT,
+                    image_path TEXT,
                     save_path TEXT,
                     is_download TINYINT DEFAULT 0,
                     created_at DATETIME
@@ -190,6 +230,68 @@ class WebConsoleServiceTest(unittest.TestCase):
         self.assertEqual(summary["range_days"], 0)
         self.assertEqual(summary["bucket"], "week")
         self.assertEqual(summary["totals"]["resources"], 3)
+
+    def test_sehua_data_uses_cursor_pagination_and_exports_only_magnets(self):
+        with sqlite3.connect(self.db_path) as connection:
+            connection.executemany(
+                """
+                INSERT INTO sehua_data
+                    (section_name, title, movie_type, magnet, publish_date, is_download, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    ("高清字幕", "资源一", "无码", "magnet:?xt=urn:btih:one", "2026-01-01", 1, "2026-01-01"),
+                    ("高清字幕", "资源二", "有码", "magnet:?xt=urn:btih:two", "2026-01-15", 1, "2026-01-15"),
+                    ("欧美专区", "资源三", "无码", "", "2026-02-01", 1, "2026-02-01"),
+                    ("欧美专区", "资源四", "无码", "magnet:?xt=urn:btih:four", "2026-02-10", 1, "2026-02-10"),
+                    ("待验证", "无效资源", "其他", "magnet:?xt=urn:btih:hidden", "2026-02-11", 0, "2026-02-11"),
+                ],
+            )
+
+        first_page = get_sehua_data(page_size=1)
+        self.assertEqual([item["id"] for item in first_page["items"]], [4])
+        self.assertTrue(first_page["has_more"])
+        self.assertEqual(first_page["next_cursor"], 4)
+        second_page = get_sehua_data(page_size=1, cursor=first_page["next_cursor"])
+        self.assertEqual([item["id"] for item in second_page["items"]], [3])
+
+        filtered = get_sehua_data(
+            page_size=20,
+            section_name="高清字幕",
+            title="资源二",
+            date_from="2026-01-10",
+            date_to="2026-01-31",
+        )
+        self.assertEqual([item["title"] for item in filtered["items"]], ["资源二"])
+        self.assertEqual(filtered["total"], 1)
+        jumped = get_sehua_data(page_size=1, page=3)
+        self.assertEqual([item["title"] for item in jumped["items"]], ["资源二"])
+        self.assertEqual(jumped["total"], 4)
+        self.assertEqual(jumped["page"], 3)
+        self.assertEqual(get_sehua_filter_options(), {
+            "sections": ["欧美专区", "高清字幕"],
+            "movie_types": ["无码", "有码"],
+        })
+        all_items = get_sehua_data(page_size=20)["items"]
+        self.assertTrue(all(item["is_download"] == 1 for item in all_items))
+
+        exported = b"".join(
+            iter_sehua_magnets(section_name="高清字幕", movie_type="有码")
+        ).decode("utf-8")
+        self.assertEqual(exported, "magnet:?xt=urn:btih:two\n")
+        all_exported = b"".join(iter_sehua_magnets()).decode("utf-8")
+        self.assertNotIn("magnet:?xt=urn:btih:hidden", all_exported)
+        title_exported = b"".join(iter_sehua_magnets(title="资源二")).decode("utf-8")
+        self.assertEqual(title_exported, "magnet:?xt=urn:btih:two\n")
+        self.assertEqual(
+            build_sehua_export_filename(
+                section_name="高清/字幕",
+                movie_type="无码",
+                date_from="2026-01-01",
+                date_to="2026-01-31",
+            ),
+            "花堂影志-高清_字幕-无码-2026-01-01至2026-01-31.txt",
+        )
 
     def test_auth_and_log_redaction(self):
         self.assertEqual(get_version(), "v3.5.0")
@@ -359,6 +461,48 @@ class WebConsoleServiceTest(unittest.TestCase):
         self.assertEqual(result["total"], 1)
         self.assertEqual(result["items"][0]["title"], "目标 MREC-016")
 
+    def test_ignored_task_can_be_archived_and_restored(self):
+        from app.core.offline_task_retry import _remember_submission_metadata
+        from app.web.services.dashboard import get_tasks
+
+        magnet = "magnet:?xt=manual"
+        self.assertEqual(
+            update_manual_submissions("archive", [magnet]),
+            1,
+        )
+
+        archived = get_tasks(status="archived")
+        ignored = get_tasks(status="ignored")
+        self.assertEqual(archived["total"], 1)
+        self.assertEqual(archived["items"][0]["magnet"], magnet)
+        self.assertEqual(archived["items"][0]["retry_state"], "archived")
+        self.assertEqual(ignored["total"], 0)
+
+        _remember_submission_metadata(
+            [{"magnet": magnet, "title": "人工资源", "save_path": "/AV/待处理"}]
+        )
+        with sqlite3.connect(self.db_path) as connection:
+            self.assertIsNone(
+                connection.execute(
+                    "SELECT 1 FROM offline_submission WHERE magnet = ?",
+                    (magnet,),
+                ).fetchone()
+            )
+
+        detail = get_task_detail(magnet)
+        self.assertEqual(detail["retry_state"], "archived")
+        self.assertIsNotNone(detail["archived_at"])
+
+        self.assertEqual(
+            update_manual_submissions("retry", [magnet]),
+            1,
+        )
+        restored = get_task_detail(magnet)
+        self.assertEqual(restored["retry_state"], "processing")
+        self.assertEqual(restored["retry_count"], 0)
+        self.assertIsNone(restored["archived_at"])
+        self.assertEqual(get_tasks(status="archived")["total"], 0)
+
     def test_postcheck_excludes_unsubmitted_ignored_items(self):
         from app.core.offline_task_retry import _postcheck_items
 
@@ -450,8 +594,15 @@ class WebConsoleServiceTest(unittest.TestCase):
                     {
                         "name": "movies",
                         "display_name": "电影",
+                        "media_type": "movie",
                         "path_map": [{"name": "外语电影", "path": "/影视/电影/外语电影"}],
-                    }
+                    },
+                    {
+                        "name": "series",
+                        "display_name": "剧集",
+                        "media_type": "series",
+                        "path_map": [{"name": "外语剧集", "path": "/影视/剧集/外语剧集"}],
+                    },
                 ],
                 "sehua_spider.sections": [
                     {"name": "国产原创", "save_path": "/AV/涩花/国产原创"}
@@ -459,6 +610,10 @@ class WebConsoleServiceTest(unittest.TestCase):
             }
         )
         self.assertIn("category_folder", result["changes"])
+        self.assertEqual(
+            result["changes"]["category_folder"]["after"][1]["media_type"],
+            "series",
+        )
         self.assertIn("sehua_spider.sections", result["changes"])
 
         with self.assertRaises(ValueError):
@@ -526,6 +681,7 @@ class WebConsoleServiceTest(unittest.TestCase):
         category = result["changes"]["category_folder"]["after"][0]
         javbus = result["changes"]["rsshub.javbus.category"]["after"][0]
         self.assertTrue(category["name"].startswith("category_") or "_" in category["name"])
+        self.assertEqual(category["media_type"], "movie")
         self.assertTrue(javbus["need_input"])
 
     def test_web_password_is_hashed_on_save(self):

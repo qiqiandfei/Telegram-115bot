@@ -249,6 +249,7 @@ function CategoryEditor({
     ? value.map((item) => ({
         name: String((item as Record<string, unknown>).name ?? ''),
         display_name: String((item as Record<string, unknown>).display_name ?? ''),
+        media_type: String((item as Record<string, unknown>).media_type ?? 'movie'),
         path_map: Array.isArray((item as Record<string, unknown>).path_map)
           ? (item as { path_map: Array<Record<string, unknown>> }).path_map.map((mapping) => ({
               name: String(mapping.name ?? ''),
@@ -302,6 +303,19 @@ function CategoryEditor({
                     onChange={(event) => updateCategory(index, { display_name: event.target.value })}
                   />
                   <Text type="secondary">内部标识由系统自动生成，无需手工维护。</Text>
+                </label>
+                <label>
+                  <Text type="secondary">媒体类型</Text>
+                  <Select
+                    value={category.media_type}
+                    options={[
+                      { value: 'movie', label: '电影' },
+                      { value: 'series', label: '剧集' },
+                      { value: 'other', label: '其他（按电影流程处理）' },
+                    ]}
+                    onChange={(selected) => updateCategory(index, { media_type: selected })}
+                  />
+                  <Text type="secondary">剧集会额外询问季度，并支持单集追加。</Text>
                 </label>
               </div>
               <div className="category-path-header">
@@ -372,7 +386,7 @@ function CategoryEditor({
         onClick={() =>
           onChange([
             ...categories,
-            { name: '', display_name: '', path_map: [{ name: '', path: '' }] },
+            { name: '', display_name: '', media_type: 'movie', path_map: [{ name: '', path: '' }] },
           ])
         }
       >

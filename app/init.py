@@ -435,6 +435,41 @@ def init_db():
                 sqlite.execute_sql(
                     f"ALTER TABLE offline_submission ADD COLUMN {column} {column_type}"
                 )
+
+        create_table_query = '''
+        CREATE TABLE IF NOT EXISTS offline_submission_archive (
+            magnet TEXT PRIMARY KEY,
+            title TEXT,
+            save_path TEXT,
+            info_hash TEXT,
+            first_seen_at DATETIME,
+            last_seen_at DATETIME,
+            next_retry_at DATETIME,
+            retry_count INTEGER DEFAULT 0,
+            last_status INTEGER,
+            needs_manual TINYINT DEFAULT -1,
+            notified_at DATETIME,
+            completed_at DATETIME,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            archived_at DATETIME NOT NULL,
+            archived_by TEXT,
+            archive_reason TEXT
+        );
+        '''
+        sqlite.execute_sql(create_table_query)
+        sqlite.execute_sql(
+            """
+            CREATE INDEX IF NOT EXISTS idx_offline_submission_active
+            ON offline_submission(needs_manual, last_seen_at DESC, created_at DESC)
+            WHERE completed_at IS NULL
+            """
+        )
+        sqlite.execute_sql(
+            """
+            CREATE INDEX IF NOT EXISTS idx_offline_submission_archive
+            ON offline_submission_archive(archived_at DESC, last_seen_at DESC)
+            """
+        )
         
         create_table_query = """
         CREATE TABLE IF NOT EXISTS av_daily_update (
@@ -467,7 +502,6 @@ def init_db():
         );
         '''
         sqlite.execute_sql(create_table_query)
-        
         create_table_query = '''
         CREATE TABLE IF NOT EXISTS sehua_data (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -487,6 +521,48 @@ def init_db():
         );
         '''
         sqlite.execute_sql(create_table_query)
+        sqlite.execute_sql(
+            """
+            CREATE INDEX IF NOT EXISTS idx_sehua_data_section_id
+            ON sehua_data(section_name, id DESC)
+            """
+        )
+        sqlite.execute_sql(
+            """
+            CREATE INDEX IF NOT EXISTS idx_sehua_data_type_id
+            ON sehua_data(movie_type, id DESC)
+            """
+        )
+        sqlite.execute_sql(
+            """
+            CREATE INDEX IF NOT EXISTS idx_sehua_data_section_type_id
+            ON sehua_data(section_name, movie_type, id DESC)
+            """
+        )
+        sqlite.execute_sql(
+            """
+            CREATE INDEX IF NOT EXISTS idx_sehua_data_publish_date_id
+            ON sehua_data(publish_date, id DESC)
+            """
+        )
+        sqlite.execute_sql(
+            """
+            CREATE INDEX IF NOT EXISTS idx_sehua_data_download_id
+            ON sehua_data(is_download, id DESC)
+            """
+        )
+        sqlite.execute_sql(
+            """
+            CREATE INDEX IF NOT EXISTS idx_sehua_data_download_section_type_id
+            ON sehua_data(is_download, section_name, movie_type, id DESC)
+            """
+        )
+        sqlite.execute_sql(
+            """
+            CREATE INDEX IF NOT EXISTS idx_sehua_data_download_publish_date_id
+            ON sehua_data(is_download, publish_date, id DESC)
+            """
+        )
         
         create_table_query = '''
         CREATE TABLE IF NOT EXISTS t66y (

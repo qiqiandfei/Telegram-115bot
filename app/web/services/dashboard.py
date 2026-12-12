@@ -42,7 +42,9 @@ def _fill_retry_display(item: dict[str, Any]) -> dict[str, Any]:
     last_status = int(item.get("last_status") or 0)
 
     item["max_submit_attempts"] = max_attempts
-    if item.get("completed_at"):
+    if item.get("archived_at"):
+        item["retry_state"] = "archived"
+    elif item.get("completed_at"):
         item["retry_state"] = "completed"
     elif needs_manual == 1:
         item["retry_state"] = "manual"
@@ -382,6 +384,8 @@ def get_tasks(
             f"WHERE needs_manual = -1 AND completed_at IS NULL "
             f"AND {VALID_OFFLINE_TASK_SQL}"
         )
+    elif status == "archived":
+        where = f"WHERE {VALID_OFFLINE_TASK_SQL}"
     elif status == "pending":
         where = (
             f"WHERE needs_manual = 0 AND completed_at IS NULL "
@@ -394,15 +398,21 @@ def get_tasks(
         params = (*params, pattern, pattern)
 
     with _connect() as connection:
+        table_name = (
+            "offline_submission_archive"
+            if status == "archived"
+            else "offline_submission"
+        )
         exists = connection.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='offline_submission'"
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            (table_name,),
         ).fetchone()
         if not exists:
             return {"items": [], "total": 0, "page": page, "page_size": page_size}
 
         total = int(
             connection.execute(
-                f"SELECT COUNT(*) FROM offline_submission {where}", params
+                f"SELECT COUNT(*) FROM {table_name} {where}", params
             ).fetchone()[0]
         )
         items = []
@@ -410,11 +420,13 @@ def get_tasks(
             f"""
             SELECT os.magnet, os.title, os.save_path, os.info_hash, os.first_seen_at,
                    os.last_seen_at,
-                   CASE WHEN os.next_retry_at > datetime('now')
+                   CASE WHEN os.next_retry_at IS NOT NULL
+                             AND os.next_retry_at > datetime('now')
                         THEN os.next_retry_at END AS next_retry_at,
                    os.retry_count, os.last_status,
-                   os.needs_manual, os.notified_at, os.completed_at, os.created_at
-            FROM offline_submission AS os
+                   os.needs_manual, os.notified_at, os.completed_at, os.created_at,
+                   {"os.archived_at" if status == "archived" else "NULL AS archived_at"}
+            FROM {table_name} AS os
             {where}
             ORDER BY
                 CASE WHEN completed_at IS NULL THEN 0 ELSE 1 END,
@@ -458,18 +470,29 @@ def get_tasks(
 
 def get_task_detail(magnet: str) -> dict[str, Any]:
     with _connect() as connection:
-        task = connection.execute(
-            """
+        tables = _existing_tables(connection)
+        task = None
+        for table_name in ("offline_submission", "offline_submission_archive"):
+            if table_name not in tables:
+                continue
+            archived_select = (
+                "archived_at" if table_name == "offline_submission_archive"
+                else "NULL AS archived_at"
+            )
+            task = connection.execute(
+                f"""
             SELECT magnet, title, save_path, retry_count, last_status,
-                   needs_manual,
+                   needs_manual, {archived_select},
                    CASE WHEN next_retry_at > datetime('now')
                         THEN next_retry_at END AS next_retry_at,
                    last_seen_at, completed_at, created_at
-            FROM offline_submission
+            FROM {table_name}
             WHERE magnet = ?
             """,
-            (magnet,),
-        ).fetchone()
+                (magnet,),
+            ).fetchone()
+            if task:
+                break
         if not task:
             return {}
         task = _fill_retry_display(dict(task))

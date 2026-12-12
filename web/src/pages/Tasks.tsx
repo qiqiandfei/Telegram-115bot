@@ -26,7 +26,7 @@ import { formatUtcDateTime } from '../utils/dateTime'
 const { Title, Text, Paragraph } = Typography
 
 interface Props {
-  initialStatus?: 'all' | 'pending' | 'manual' | 'ignored'
+  initialStatus?: 'all' | 'pending' | 'manual' | 'ignored' | 'archived'
 }
 
 const retryStateMeta = {
@@ -44,6 +44,11 @@ const retryStateMeta = {
     label: '已忽略',
     color: 'default',
     tooltip: '该任务已停止自动提交。',
+  },
+  archived: {
+    label: '已归档',
+    color: 'default',
+    tooltip: '任务已移入长期归档，不参与日常自动处理。',
   },
   cooldown: {
     label: '冷却中',
@@ -70,7 +75,7 @@ const retryStateMeta = {
 export default function Tasks({ initialStatus = 'manual' }: Props) {
   const [data, setData] = useState<TaskList | null>(null)
   const [status, setStatus] = useState<
-    'all' | 'pending' | 'manual' | 'ignored'
+    'all' | 'pending' | 'manual' | 'ignored' | 'archived'
   >(initialStatus)
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(20)
@@ -113,31 +118,67 @@ export default function Tasks({ initialStatus = 'manual' }: Props) {
     filtered.some(
       (item) =>
         item.magnet === magnet &&
-        (item.needs_manual === 1 || item.needs_manual === -1) &&
+        (item.needs_manual === 1 ||
+          item.needs_manual === -1 ||
+          item.retry_state === 'archived') &&
         !item.completed_at,
     ),
   )
   const ignorableMagnets = retryableMagnets.filter((magnet) =>
-    filtered.some((item) => item.magnet === magnet && item.needs_manual === 1),
+    filtered.some(
+      (item) =>
+        item.magnet === magnet &&
+        item.needs_manual === 1 &&
+        item.retry_state !== 'archived',
+    ),
+  )
+  const archivableMagnets = selectedMagnets.filter((magnet) =>
+    filtered.some(
+      (item) =>
+        item.magnet === magnet &&
+        [1, -1].includes(item.needs_manual) &&
+        ['manual', 'ignored'].includes(item.retry_state) &&
+        !item.completed_at,
+    ),
   )
 
-  function confirmAction(action: 'retry' | 'ignore', all = false) {
+  function confirmAction(action: 'retry' | 'ignore' | 'archive', all = false) {
     const magnets = all
       ? null
-      : (action === 'retry' ? retryableMagnets : ignorableMagnets)
+      : action === 'retry'
+        ? retryableMagnets
+        : action === 'archive'
+          ? archivableMagnets
+          : ignorableMagnets
     if (!all && magnets && magnets.length === 0) {
-      message.warning('请先选择需要人工处理的任务')
+      message.warning('请先选择可操作的任务')
       return
     }
-    const scope = magnets ? `已选择的 ${magnets.length} 个任务` : '全部待人工处理任务'
+    const scope = magnets
+      ? `已选择的 ${magnets.length} 个任务`
+      : action === 'archive'
+        ? '全部已忽略任务'
+        : '全部待人工处理任务'
     Modal.confirm({
-      title: action === 'retry' ? '确认重新提交任务？' : '确认忽略任务？',
+      title:
+        action === 'retry'
+          ? '确认重新提交任务？'
+          : action === 'archive'
+            ? '确认归档任务？'
+            : '确认忽略任务？',
       content:
         action === 'retry'
           ? `${scope}将重置提交次数，并在下一次定时任务中重新提交，可能再次消耗离线额度。`
-          : `${scope}将停止自动提交且不再继续消耗额度，记录仍会保留。`,
-      okText: action === 'retry' ? '确认重试' : '确认忽略',
-      okButtonProps: { danger: action === 'ignore' },
+          : action === 'archive'
+            ? `${scope}将移入独立归档表，长期保留且不会参与日常任务查询，之后仍可恢复重试。`
+            : `${scope}将停止自动提交且不再继续消耗额度，记录仍会保留。`,
+      okText:
+        action === 'retry'
+          ? '确认重试'
+          : action === 'archive'
+            ? '确认归档'
+            : '确认忽略',
+      okButtonProps: { danger: action !== 'retry' },
       cancelText: '取消',
       onOk: async () => {
         setActionLoading(true)
@@ -145,7 +186,7 @@ export default function Tasks({ initialStatus = 'manual' }: Props) {
           const result = await applyTaskAction(action, magnets)
           message.success(
             result.affected
-              ? `已${action === 'retry' ? '重置' : '忽略'} ${result.affected} 个任务`
+              ? `已${action === 'retry' ? '恢复重试' : action === 'archive' ? '归档' : '忽略'} ${result.affected} 个任务`
               : '任务已被其他流程处理',
           )
           setSelectedMagnets([])
@@ -160,17 +201,29 @@ export default function Tasks({ initialStatus = 'manual' }: Props) {
   }
 
   function confirmActionForMagnet(
-    action: 'retry' | 'ignore',
+    action: 'retry' | 'ignore' | 'archive',
     magnet: string,
   ) {
     Modal.confirm({
-      title: action === 'retry' ? '确认重新提交这个任务？' : '确认忽略这个任务？',
+      title:
+        action === 'retry'
+          ? '确认重新提交这个任务？'
+          : action === 'archive'
+            ? '确认归档这个任务？'
+            : '确认忽略这个任务？',
       content:
         action === 'retry'
           ? '任务会重置提交次数，并在下一次定时任务中重新提交。'
-          : '任务将停止自动提交，不再继续消耗离线额度。',
-      okText: action === 'retry' ? '确认重试' : '确认忽略',
-      okButtonProps: { danger: action === 'ignore' },
+          : action === 'archive'
+            ? '任务将移入独立归档表，长期保留并停止参与日常查询。'
+            : '任务将停止自动提交，不再继续消耗离线额度。',
+      okText:
+        action === 'retry'
+          ? '确认重试'
+          : action === 'archive'
+            ? '确认归档'
+            : '确认忽略',
+      okButtonProps: { danger: action !== 'retry' },
       cancelText: '取消',
       onOk: async () => {
         setActionLoading(true)
@@ -178,7 +231,7 @@ export default function Tasks({ initialStatus = 'manual' }: Props) {
           const result = await applyTaskAction(action, [magnet])
           message.success(
             result.affected
-              ? `任务已${action === 'retry' ? '恢复重试' : '忽略'}`
+              ? `任务已${action === 'retry' ? '恢复重试' : action === 'archive' ? '归档' : '忽略'}`
               : '任务已被其他流程处理',
           )
           setSelectedMagnets([])
@@ -268,6 +321,7 @@ export default function Tasks({ initialStatus = 'manual' }: Props) {
         if (record.retry_state === 'processing') return '等待 115 处理'
         if (record.retry_state === 'manual') return '等待人工处理'
         if (record.retry_state === 'ignored') return '已停止自动重试'
+        if (record.retry_state === 'archived') return '已移入长期归档'
         return '-'
       },
     },
@@ -298,12 +352,28 @@ export default function Tasks({ initialStatus = 'manual' }: Props) {
           >
             忽略已选
           </Button>
-          <Button loading={actionLoading} onClick={() => confirmAction('retry', true)}>
-            全部重试
+          <Button
+            disabled={!archivableMagnets.length}
+            loading={actionLoading}
+            onClick={() => confirmAction('archive')}
+          >
+            归档已选
           </Button>
-          <Button danger loading={actionLoading} onClick={() => confirmAction('ignore', true)}>
-            全部忽略
-          </Button>
+          {status === 'manual' && (
+            <>
+              <Button loading={actionLoading} onClick={() => confirmAction('retry', true)}>
+                全部重试
+              </Button>
+              <Button danger loading={actionLoading} onClick={() => confirmAction('ignore', true)}>
+                全部忽略
+              </Button>
+            </>
+          )}
+          {status === 'ignored' && (
+            <Button loading={actionLoading} onClick={() => confirmAction('archive', true)}>
+              全部归档
+            </Button>
+          )}
         </Space>
       </div>
       {error && <Alert type="error" showIcon message={error} />}
@@ -322,6 +392,7 @@ export default function Tasks({ initialStatus = 'manual' }: Props) {
               { value: 'pending', label: '处理中' },
               { value: 'manual', label: '需人工处理' },
               { value: 'ignored', label: '已忽略' },
+              { value: 'archived', label: '已归档' },
             ]}
           />
           <Input
@@ -440,7 +511,10 @@ export default function Tasks({ initialStatus = 'manual' }: Props) {
                       <Button
                         type="primary"
                         icon={<CheckCircleOutlined />}
-                        disabled={![1, -1].includes(record.needs_manual)}
+                        disabled={
+                          ![1, -1].includes(record.needs_manual) &&
+                          record.retry_state !== 'archived'
+                        }
                         onClick={() => confirmActionForMagnet('retry', record.magnet)}
                       >
                         重试
@@ -452,6 +526,12 @@ export default function Tasks({ initialStatus = 'manual' }: Props) {
                         onClick={() => confirmActionForMagnet('ignore', record.magnet)}
                       >
                         忽略
+                      </Button>
+                      <Button
+                        disabled={!['manual', 'ignored'].includes(record.retry_state)}
+                        onClick={() => confirmActionForMagnet('archive', record.magnet)}
+                      >
+                        归档
                       </Button>
                     </Space>
                   </div>

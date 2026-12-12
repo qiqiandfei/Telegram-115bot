@@ -2,7 +2,7 @@ import sqlite3
 from typing import Literal
 
 from fastapi import APIRouter, Depends, Query, Request, Response
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 import init
@@ -46,6 +46,14 @@ from app.web.services.telegram_session import (
     submit_telegram_code,
     submit_telegram_password,
 )
+from app.web.services.sehua_data import (
+    build_sehua_export_filename,
+    export_content_disposition,
+    get_sehua_data,
+    get_sehua_filter_options,
+    iter_sehua_magnets,
+    send_sehua_export_to_telegram,
+)
 
 router = APIRouter()
 
@@ -56,7 +64,7 @@ class LoginRequest(BaseModel):
 
 
 class TaskActionRequest(BaseModel):
-    action: Literal["retry", "ignore"]
+    action: Literal["retry", "ignore", "archive"]
     magnets: list[str] | None = Field(default=None, min_length=1, max_length=1000)
 
 
@@ -76,6 +84,14 @@ class TelegramSessionStepRequest(BaseModel):
 
 class TelegramSessionCancelRequest(BaseModel):
     request_id: str = Field(min_length=32, max_length=64)
+
+
+class SehuaExportRequest(BaseModel):
+    section_name: str = Field(default="", max_length=200)
+    movie_type: str = Field(default="", max_length=100)
+    title: str = Field(default="", max_length=200)
+    date_from: str = Field(default="", pattern=r"^(?:\d{4}-\d{2}-\d{2})?$")
+    date_to: str = Field(default="", pattern=r"^(?:\d{4}-\d{2}-\d{2})?$")
 
 
 @router.get("/auth/session")
@@ -133,7 +149,7 @@ def dashboard_summary(
 def tasks(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
-    status: Literal["all", "pending", "manual", "ignored"] = "all",
+    status: Literal["all", "pending", "manual", "ignored", "archived"] = "all",
     keyword: str = Query("", max_length=200),
     _: str = Depends(require_session),
 ):
@@ -157,6 +173,95 @@ def task_actions(
     username: str = Depends(require_session),
 ):
     return update_tasks(username, payload.action, payload.magnets)
+
+
+@router.get("/sehua-data/filters")
+def sehua_data_filters(_: str = Depends(require_session)):
+    return get_sehua_filter_options()
+
+
+@router.get("/sehua-data")
+def sehua_data_list(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    cursor: int | None = Query(None, ge=1),
+    section_name: str = Query("", max_length=200),
+    movie_type: str = Query("", max_length=100),
+    title: str = Query("", max_length=200),
+    date_from: str = Query("", pattern=r"^(?:\d{4}-\d{2}-\d{2})?$"),
+    date_to: str = Query("", pattern=r"^(?:\d{4}-\d{2}-\d{2})?$"),
+    _: str = Depends(require_session),
+):
+    if date_from and date_to and date_from > date_to:
+        return JSONResponse(status_code=422, content={"detail": "开始日期不能晚于结束日期"})
+    return get_sehua_data(
+        page_size=page_size,
+        page=page,
+        cursor=cursor,
+        section_name=section_name,
+        movie_type=movie_type,
+        title=title,
+        date_from=date_from,
+        date_to=date_to,
+    )
+
+
+@router.get("/sehua-data/export")
+def sehua_data_export(
+    section_name: str = Query("", max_length=200),
+    movie_type: str = Query("", max_length=100),
+    title: str = Query("", max_length=200),
+    date_from: str = Query("", pattern=r"^(?:\d{4}-\d{2}-\d{2})?$"),
+    date_to: str = Query("", pattern=r"^(?:\d{4}-\d{2}-\d{2})?$"),
+    _: str = Depends(require_session),
+):
+    if date_from and date_to and date_from > date_to:
+        return JSONResponse(status_code=422, content={"detail": "开始日期不能晚于结束日期"})
+    filename = build_sehua_export_filename(
+        section_name=section_name,
+        movie_type=movie_type,
+        title=title,
+        date_from=date_from,
+        date_to=date_to,
+    )
+    return StreamingResponse(
+        iter_sehua_magnets(
+            section_name=section_name,
+            movie_type=movie_type,
+            title=title,
+            date_from=date_from,
+            date_to=date_to,
+        ),
+        media_type="text/plain; charset=utf-8",
+        headers={"Content-Disposition": export_content_disposition(filename)},
+    )
+
+
+@router.post("/sehua-data/export/telegram")
+async def sehua_data_export_telegram(
+    payload: SehuaExportRequest,
+    username: str = Depends(require_session),
+):
+    if payload.date_from and payload.date_to and payload.date_from > payload.date_to:
+        return JSONResponse(status_code=422, content={"detail": "开始日期不能晚于结束日期"})
+    try:
+        result = await send_sehua_export_to_telegram(**payload.model_dump())
+        _record_audit(
+            username,
+            "sehua.export.telegram",
+            result["filename"],
+            "sent",
+            {"size": result["size"], **payload.model_dump()},
+        )
+        return result
+    except ValueError as error:
+        from fastapi import HTTPException
+
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    except RuntimeError as error:
+        from fastapi import HTTPException
+
+        raise HTTPException(status_code=409, detail=str(error)) from error
 
 
 @router.get("/subscriptions")

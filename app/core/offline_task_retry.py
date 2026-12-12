@@ -93,9 +93,22 @@ def _remember_active_tasks(active_tasks):
 
 def _remember_submission_metadata(items):
     with SqlLiteLib() as sqlite:
+        has_archive = bool(
+            sqlite.query_one(
+                """
+                SELECT 1 FROM sqlite_master
+                WHERE type = 'table' AND name = 'offline_submission_archive'
+                """
+            )
+        )
         for item in items:
             magnet = item.get("magnet")
             if not magnet:
+                continue
+            if has_archive and sqlite.query_one(
+                "SELECT 1 FROM offline_submission_archive WHERE magnet = ?",
+                (magnet,),
+            ):
                 continue
             sqlite.execute_sql(
                 """
@@ -153,12 +166,36 @@ def _filter_pending_offline_items(items):
                 tuple(item['magnet'] for item in items),
             )
         }
+        has_archive = bool(
+            sqlite.query_one(
+                """
+                SELECT 1 FROM sqlite_master
+                WHERE type = 'table' AND name = 'offline_submission_archive'
+                """
+            )
+        )
+        archived = (
+            {
+                row["magnet"]
+                for row in sqlite.query_all(
+                    "SELECT magnet FROM offline_submission_archive WHERE magnet IN ({})".format(
+                        ",".join("?" for _ in items)
+                    ),
+                    tuple(item["magnet"] for item in items),
+                )
+            }
+            if has_archive
+            else set()
+        )
 
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     pending = []
     for item in items:
         magnet = item.get('magnet')
         if not magnet:
+            continue
+        if magnet in archived:
+            init.logger.info(f"任务[{item.get('title', magnet)}]已归档，跳过自动提交")
             continue
 
         active_task = active_by_url.get(offline_task_key(magnet))
@@ -186,7 +223,7 @@ def _filter_pending_offline_items(items):
                     )
                 if not tracked_task.get('notified_at'):
                     _manual_intervention_magnets.add(magnet)
-                init.logger.error(
+                init.logger.warning(
                     f"任务[{item.get('title', magnet)}]已提交 {retry_count} 次，"
                     f"达到上限 {max_submit_attempts}，不再自动扣除额度"
                 )

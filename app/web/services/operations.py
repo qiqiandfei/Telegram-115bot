@@ -54,7 +54,7 @@ def _record_audit(
 
 def update_tasks(
     username: str,
-    action: Literal["retry", "ignore"],
+    action: Literal["retry", "ignore", "archive"],
     magnets: list[str] | None = None,
 ) -> dict[str, Any]:
     count = update_manual_submissions(action, magnets)

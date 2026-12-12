@@ -964,15 +964,37 @@ class OpenAPI_115:
             except Exception as e:
                 init.logger.warn(f"清除移动目标缓存异常: {e}")
 
-            # 3. 执行删除源文件
-            # delete_single_file 内部已经处理了 source_path 的缓存清除
-            delete_result = self.delete_single_file(source_path)
-            
-            if delete_result == True:
-                return True
-            else:
-                init.logger.warn(f"移动文件失败: 删除源文件失败")
-                return False
+            # 3. 删除源文件。删除接口超时后仍可能已被服务端执行，必须重新确认。
+            for attempt in range(3):
+                try:
+                    delete_result = self.delete_single_file(source_path)
+                except Exception as error:
+                    delete_result = False
+                    init.logger.warn(
+                        f"删除源文件异常，将确认服务端状态后重试: {error}"
+                    )
+
+                if delete_result is True:
+                    return True
+
+                self.file_info_cache.pop(source_path, None)
+                time.sleep(1)
+                if not self.get_file_info(source_path):
+                    init.logger.info(
+                        f"删除源文件请求虽未确认，但已在服务端完成: {source_path}"
+                    )
+                    return True
+
+                if attempt < 2:
+                    init.logger.warn(
+                        f"删除源文件失败，1秒后进行第 {attempt + 2} 次尝试: "
+                        f"{source_path}"
+                    )
+
+            init.logger.warn(
+                f"移动文件失败: 复制已完成，但源文件删除失败: {source_path}"
+            )
+            return False
         else:
             init.logger.warn(f"移动文件失败: 复制文件失败")
             return False

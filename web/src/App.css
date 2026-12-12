@@ -11,6 +11,37 @@
   border-radius: 8px;
 }
 
+.sehua-filter-bar {
+  width: 100%;
+}
+
+.sehua-filter-select {
+  width: 220px;
+}
+
+.sehua-type-select {
+  width: 160px;
+}
+
+.sehua-title-filter {
+  width: 240px;
+}
+
+.sehua-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding-top: 16px;
+}
+
+@media (max-width: 900px) {
+  .sehua-pagination {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+}
+
 .telegram-session-grid {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 320px;

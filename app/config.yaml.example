@@ -67,6 +67,7 @@ clean_policy:
 category_folder:
   # 电影下的分类目录，不能修改
   - name: movies
+    media_type: movie
     # 选择保存目录的第一级分类目录，不建议修改
     display_name: 电影
     # 一级分类目录(电影)下的二级分类，可按需修改或添加
@@ -83,11 +84,21 @@ category_folder:
   # 结构与电影完全一致不再赘述
   - name: av
     display_name: AV
+    media_type: other
     path_map:
       - name: 码の谜
         path: /AV/有码
       - name: 祼の真
         path: /AV/无码
+  # 剧集：选择该分类后会要求输入季编号
+  - name: series
+    display_name: 剧集
+    media_type: series
+    path_map:
+      - name: 外语剧集
+        path: /影视/剧集/外语剧集
+      - name: 国产剧集
+        path: /影视/剧集/国产剧集
 
 #############################################AV日更#######################################
 # 自动同步最新AV

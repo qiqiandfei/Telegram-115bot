@@ -51,12 +51,12 @@ FIELD_GROUPS = [
         "sections": [
             {
                 "title": "分类目录",
-                "description": "只配置 Telegram 中看到的显示名称；内部标识会自动生成。每个分类可以动态添加多个 115 完整路径。",
+                "description": "配置 Telegram 中看到的显示名称、媒体类型与 115 保存目录。剧集分类会额外提示季度编号。",
                 "fields": [
                     _field(
                         "category_folder",
                         "目录分类",
-                        "下载完成后用于选择保存位置。每项只需设置显示名称和可动态增删的目录映射，内部标识由系统自动生成。",
+                        "下载完成后用于选择保存位置。媒体类型决定是否进入电影或剧集整理流程；剧集类型会额外提示季度编号。",
                         "category-list",
                     ),
                     _field(
@@ -453,6 +453,12 @@ def _coerce_list(path: str, value: Any) -> list[dict[str, Any]]:
             mappings = item.get("path_map")
             if not isinstance(mappings, list) or not mappings:
                 raise ValueError(f"{path}[{index}] 至少需要一个目录")
+            media_type = str(item.get("media_type") or "movie").strip().lower()
+            if media_type not in {"movie", "series", "other"}:
+                raise ValueError(
+                    f"{path}[{index}] 的媒体类型必须是 movie、series 或 other"
+                )
+            item["media_type"] = media_type
             for mapping_index, mapping in enumerate(mappings):
                 if not isinstance(mapping, dict) or not str(mapping.get("name", "")).strip() or not str(mapping.get("path", "")).strip():
                     raise ValueError(f"{path}[{index}] 第 {mapping_index + 1} 个目录不完整")

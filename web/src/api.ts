@@ -83,6 +83,7 @@ export interface TaskList {
       | 'completed'
       | 'manual'
       | 'ignored'
+      | 'archived'
       | 'cooldown'
       | 'waiting_retry'
       | 'retry_exhausted'
@@ -92,6 +93,7 @@ export interface TaskList {
     next_retry_at: string | null
     last_seen_at: string | null
     completed_at: string | null
+    archived_at?: string | null
     created_at: string
     source_url?: string | null
     source_detail?: {
@@ -139,6 +141,38 @@ export interface AuditItem {
   result: string
   detail: Record<string, unknown>
   created_at: string
+}
+
+export interface SehuaDataItem {
+  id: number
+  section_name: string | null
+  av_number: string | null
+  title: string | null
+  movie_type: string | null
+  size: string | null
+  magnet: string | null
+  post_url: string | null
+  publish_date: string | null
+  pub_url: string | null
+  save_path: string | null
+  is_download: number
+  created_at: string
+}
+
+export interface SehuaDataList {
+  items: SehuaDataItem[]
+  next_cursor: number | null
+  has_more: boolean
+  total: number
+  page: number
+}
+
+export interface SehuaFilters {
+  section_name: string
+  movie_type: string
+  title: string
+  date_from: string
+  date_to: string
 }
 
 export interface Health {
@@ -280,7 +314,7 @@ export function getDashboard(days: number, bucket: 'day' | 'week' | 'month') {
 export function getTasks(
   page: number,
   pageSize: number,
-  status: 'all' | 'pending' | 'manual' | 'ignored',
+  status: 'all' | 'pending' | 'manual' | 'ignored' | 'archived',
   keyword = '',
 ) {
   const params = new URLSearchParams({
@@ -294,6 +328,48 @@ export function getTasks(
 
 export function getTaskDetail(magnet: string) {
   return request<TaskList['items'][number]>(`/tasks/detail?magnet=${encodeURIComponent(magnet)}`)
+}
+
+function sehuaFilterParams(filters: SehuaFilters) {
+  const params = new URLSearchParams()
+  if (filters.section_name) params.set('section_name', filters.section_name)
+  if (filters.movie_type) params.set('movie_type', filters.movie_type)
+  if (filters.title) params.set('title', filters.title)
+  if (filters.date_from) params.set('date_from', filters.date_from)
+  if (filters.date_to) params.set('date_to', filters.date_to)
+  return params
+}
+
+export function getSehuaFilterOptions() {
+  return request<{ sections: string[]; movie_types: string[] }>('/sehua-data/filters')
+}
+
+export function getSehuaData(
+  pageSize: number,
+  page: number,
+  cursor: number | null,
+  filters: SehuaFilters,
+) {
+  const params = sehuaFilterParams(filters)
+  params.set('page_size', String(pageSize))
+  params.set('page', String(page))
+  if (cursor) params.set('cursor', String(cursor))
+  return request<SehuaDataList>(`/sehua-data?${params}`)
+}
+
+export function sehuaExportUrl(filters: SehuaFilters) {
+  const params = sehuaFilterParams(filters)
+  return `/api/sehua-data/export?${params}`
+}
+
+export function sendSehuaExportToTelegram(filters: SehuaFilters) {
+  return request<{ sent: boolean; filename: string; size: number }>(
+    '/sehua-data/export/telegram',
+    {
+      method: 'POST',
+      body: JSON.stringify(filters),
+    },
+  )
 }
 
 
@@ -317,7 +393,7 @@ export function getLogs(level: string, limit: number) {
 }
 
 export function applyTaskAction(
-  action: 'retry' | 'ignore',
+  action: 'retry' | 'ignore' | 'archive',
   magnets: string[] | null,
 ) {
   return request<{ action: string; affected: number }>('/tasks/actions', {

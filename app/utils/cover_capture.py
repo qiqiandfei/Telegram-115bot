@@ -23,6 +23,22 @@ class MovieInfo(TypedDict):
     post_url: str
 
 
+class SeriesInfo(TypedDict):
+    series_name: str
+    season_number: int
+    tmdb_season_number: int | None
+    brief: str
+    post_url: str
+    tmdb_id: int | None
+
+
+def _tmdb_auth(api_key: str, params: dict, headers: dict) -> None:
+    if api_key.startswith("eyJ"):
+        headers["Authorization"] = f"Bearer {api_key}"
+    else:
+        params["api_key"] = api_key
+
+
 def get_movie_cover_by_api(query: str, year: int | None = None) -> MovieInfo:
     """
     通过TMDB API获取电影名称、上映年份、简介和封面URL
@@ -47,10 +63,7 @@ def get_movie_cover_by_api(query: str, year: int | None = None) -> MovieInfo:
     if year:
         params["year"] = year
     # v4 token 是JWT(以eyJ开头)，用Bearer；否则作为v3 api_key
-    if api_key.startswith("eyJ"):
-        headers["Authorization"] = f"Bearer {api_key}"
-    else:
-        params["api_key"] = api_key
+    _tmdb_auth(api_key, params, headers)
     try:
         response = requests.get("https://api.themoviedb.org/3/search/movie",
                                 headers=headers, params=params, timeout=15)
@@ -78,6 +91,179 @@ def get_movie_cover_by_api(query: str, year: int | None = None) -> MovieInfo:
     except Exception as e:
         init.logger.error(f"TMDB API获取封面失败: {e}")
         return movie_info
+
+
+def _series_match_score(query: str, reference: str, candidate: dict) -> int:
+    query_text = str(query or "").strip().lower()
+    reference_text = str(reference or "").lower()
+    names = [
+        str(candidate.get("name") or "").strip().lower(),
+        str(candidate.get("original_name") or "").strip().lower(),
+    ]
+    score = 0
+    if query_text in names:
+        score += 50
+    elif any(query_text and name.startswith(query_text) for name in names):
+        score += 15
+
+    first_air_date = str(candidate.get("first_air_date") or "")
+    candidate_year = first_air_date[:4] if len(first_air_date) >= 4 else ""
+    reference_years = {
+        year
+        for year in re.findall(r"(?<!\d)(?:19|20)\d{2}(?!\d)", reference_text)
+    }
+    if candidate_year in reference_years:
+        score += 100
+
+    markers = (
+        (2, r"(?:第二季|第2季|blue\s+planet\s+ii|\bii\b)"),
+        (3, r"(?:第三季|第3季|blue\s+planet\s+iii|\biii\b)"),
+        (4, r"(?:第四季|第4季|blue\s+planet\s+iv|\biv\b)"),
+    )
+    for ordinal, pattern in markers:
+        if not re.search(pattern, reference_text, re.IGNORECASE):
+            continue
+        title_markers = (
+            str(ordinal),
+            {2: " ii", 3: " iii", 4: " iv"}[ordinal],
+        )
+        if any(
+            marker in f" {name}"
+            for name in names
+            for marker in title_markers
+        ):
+            score += 60
+    return score
+
+
+def _standalone_series_ordinal(series_name: str) -> int | None:
+    text = str(series_name or "").lower()
+    markers = (
+        (4, r"(?:\biv\b|第4季|第四季|4$)"),
+        (3, r"(?:\biii\b|第3季|第三季|3$)"),
+        (2, r"(?:\bii\b|第2季|第二季|2$)"),
+    )
+    for ordinal, pattern in markers:
+        if re.search(pattern, text):
+            return ordinal
+    return None
+
+
+def _fetch_tmdb_season(
+    series_id: int,
+    requested_season: int,
+    fallback_season: int | None,
+    api_key: str,
+) -> tuple[dict, int] | None:
+    season_numbers = [requested_season]
+    if fallback_season and fallback_season != requested_season:
+        season_numbers.append(fallback_season)
+
+    for season_number in season_numbers:
+        params = {"language": "zh-CN"}
+        headers = {"accept": "application/json", "user-agent": init.USER_AGENT}
+        _tmdb_auth(api_key, params, headers)
+        response = requests.get(
+            f"https://api.themoviedb.org/3/tv/{series_id}/season/{season_number}",
+            headers=headers,
+            params=params,
+            timeout=15,
+        )
+        if response.status_code != 200:
+            continue
+        season = response.json()
+        if int(season.get("season_number", -1)) == season_number:
+            return season, season_number
+    return None
+
+
+def get_series_cover_by_api(
+    query: str,
+    season_number: int,
+    reference: str = "",
+) -> SeriesInfo:
+    series_info: SeriesInfo = {
+        "series_name": query,
+        "season_number": season_number,
+        "tmdb_season_number": None,
+        "brief": "",
+        "post_url": "",
+        "tmdb_id": None,
+    }
+    api_key = str(init.bot_config.get("tmdb_api_key", "")).strip()
+    if not api_key or api_key.lower() == "your_tmdb_api_key":
+        _log("warning", "未配置TMDB API Key(tmdb_api_key)")
+        return series_info
+
+    headers = {"accept": "application/json", "user-agent": init.USER_AGENT}
+    params = {
+        "query": query,
+        "language": "zh-CN",
+        "include_adult": "false",
+        "page": 1,
+    }
+    _tmdb_auth(api_key, params, headers)
+
+    try:
+        search_response = requests.get(
+            "https://api.themoviedb.org/3/search/tv",
+            headers=headers,
+            params=params,
+            timeout=15,
+        )
+        if search_response.status_code != 200:
+            _log(
+                "warning",
+                f"TMDB剧集搜索失败: {search_response.status_code}"
+            )
+            return series_info
+
+        results = search_response.json().get("results", [])
+        matched = max(
+            results,
+            key=lambda item: _series_match_score(query, reference, item),
+            default=None,
+        )
+        if not matched or not matched.get("id"):
+            _log("info", f"TMDB未找到匹配剧集: {query}")
+            return series_info
+
+        series_id = int(matched["id"])
+        series_info["tmdb_id"] = series_id
+        series_info["series_name"] = (
+            matched.get("name") or matched.get("original_name") or query
+        )
+
+        ordinal = _standalone_series_ordinal(series_info["series_name"])
+        fallback_season = 1 if ordinal and ordinal == season_number else None
+        season_result = _fetch_tmdb_season(
+            series_id,
+            season_number,
+            fallback_season,
+            api_key,
+        )
+        if not season_result:
+            _log(
+                "warning",
+                f"TMDB未找到剧集[{series_id}]第{season_number}季信息"
+            )
+            return series_info
+
+        season, tmdb_season_number = season_result
+        series_info["tmdb_season_number"] = tmdb_season_number
+        series_info["brief"] = (
+            season.get("overview")
+            or matched.get("overview")
+            or ""
+        )
+        if season.get("poster_path"):
+            series_info["post_url"] = (
+                f"https://image.tmdb.org/t/p/w500{season['poster_path']}"
+            )
+        return series_info
+    except Exception as error:
+        _log("error", f"TMDB API获取剧集封面失败: {error}")
+        return series_info
 
 
 JAVBUS_BASE_URL = "https://www.javbus.com"

@@ -231,6 +231,525 @@ class WebConsoleServiceTest(unittest.TestCase):
         self.assertEqual(summary["bucket"], "week")
         self.assertEqual(summary["totals"]["resources"], 3)
 
+    def test_dashboard_pending_only_counts_active_offline_submissions(self):
+        from app.web.services.dashboard import get_tasks
+
+        recent = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
+        with sqlite3.connect(self.db_path) as connection:
+            connection.executemany(
+                """
+                INSERT INTO javbus
+                    (title, magnet, save_path, is_download, created_at)
+                VALUES (?, ?, ?, 0, ?)
+                """,
+                [
+                    ("待提交资源", "magnet:?xt=unsubmitted", "/AV/待提交", recent),
+                    ("已忽略资源", "magnet:?xt=ignored", "/AV/已忽略", recent),
+                    ("已归档资源", "magnet:?xt=archived", "/AV/已归档", recent),
+                ],
+            )
+            connection.execute(
+                """
+                INSERT INTO offline_submission
+                    (magnet, title, save_path, needs_manual, created_at)
+                VALUES (?, ?, ?, -1, ?)
+                """,
+                ("magnet:?xt=ignored", "已忽略资源", "/AV/已忽略", recent),
+            )
+            connection.execute(
+                """
+                INSERT INTO offline_submission_archive
+                    (magnet, title, save_path, needs_manual, created_at, archived_at)
+                VALUES (?, ?, ?, -1, ?, ?)
+                """,
+                (
+                    "magnet:?xt=archived",
+                    "已归档资源",
+                    "/AV/已归档",
+                    recent,
+                    recent,
+                ),
+            )
+
+        summary = get_dashboard_summary(days=30, bucket="day")
+        pending = get_tasks(status="pending")
+
+        self.assertEqual(summary["totals"]["pending"], pending["total"])
+        self.assertEqual(summary["totals"]["pending"], 0)
+        self.assertEqual(summary["totals"]["unsubmitted"], 1)
+        self.assertEqual(summary["totals"]["ignored"], 2)
+
+    def test_sync_directory_collects_all_pages(self):
+        from app.core.open_115 import OpenAPI_115
+
+        client = object.__new__(OpenAPI_115)
+        client.get_file_info = lambda path: {"file_id": "root"}
+        pages = {
+            ("root", 0): [
+                {"fid": "root-file", "fc": "4", "fn": "root.mp4"},
+                {"fid": "season-1", "fc": 0, "fn": "Season 1"},
+            ],
+            ("season-1", 0): [
+                {"fid": "one", "fc": "4", "fn": "one.mkv"},
+                {"fid": "nested", "fc": 0, "fn": "Extras"},
+            ],
+            ("nested", 0): [
+                {"fid": "three", "fc": "4", "fn": "three.mp4"},
+            ],
+        }
+        client.get_file_list = (
+            lambda params: pages.get((params["cid"], params["offset"]), [])
+        )
+
+        result = client.get_sync_dir("/media", limit=2)
+
+        self.assertEqual(
+            result,
+            ["root.mp4", "Season 1/one.mkv", "Season 1/Extras/three.mp4"],
+        )
+
+        failed_client = object.__new__(OpenAPI_115)
+        failed_client.get_file_info = lambda path: None
+        with self.assertRaisesRegex(RuntimeError, "获取目录信息失败"):
+            failed_client.get_sync_dir("/media")
+
+    def test_sync_directories_include_config_strategy_and_database_paths(self):
+        from app.web.services.strm_sync import get_sync_directories
+
+        original_config = init.bot_config
+        init.bot_config = {
+            **original_config,
+            "category_folder": [
+                {
+                    "name": "movies",
+                    "display_name": "电影",
+                    "path_map": [{"name": "外语电影", "path": "/影视/电影/外语"}],
+                }
+            ],
+            "sehua_spider": {
+                "sections": [
+                    {"name": "高清", "save_path": "/AV/涩花/高清"},
+                ]
+            },
+        }
+        self.strategy_path.write_text(
+            yaml.safe_dump(
+                {
+                    "title_regular": [
+                        {
+                            "section_name": "高清",
+                            "strategy_name": "专题",
+                            "pattern": "专题",
+                            "specify_save_path": "/AV/涩花/专题",
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        with sqlite3.connect(self.db_path) as connection:
+            connection.execute(
+                """
+                INSERT INTO javbus
+                    (title, magnet, save_path, is_download, created_at)
+                VALUES (?, ?, ?, 0, ?)
+                """,
+                (
+                    "数据库目录",
+                    "magnet:?xt=directory",
+                    "/AV/JavBus/数据库目录",
+                    datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                ),
+            )
+        try:
+            paths = {item["path"] for item in get_sync_directories()}
+            self.assertIn("/影视/电影/外语", paths)
+            self.assertIn("/AV/涩花/高清", paths)
+            self.assertIn("/AV/涩花/专题", paths)
+            self.assertIn("/AV/JavBus/数据库目录", paths)
+        finally:
+            init.bot_config = original_config
+
+    def test_generate_strm_marks_source_complete_only_after_write(self):
+        from app.core.offline_task_retry import generate_strm_file
+
+        strm_root = Path(self.temp_dir.name) / "download-strm"
+        original_config = init.bot_config
+        init.bot_config = {
+            **original_config,
+            "strm_mode": "strm_302",
+            "strm_root": str(strm_root),
+            "openlist_root": "/115",
+            "mount_root": "/CloudNAS/115",
+        }
+        completion = {
+            "table": "sehua_data",
+            "id": 1,
+            "magnet": "magnet:?xt=strm-complete",
+        }
+        with sqlite3.connect(self.db_path) as connection:
+            connection.execute(
+                """
+                INSERT INTO sehua_data
+                    (id, title, magnet, is_download, created_at)
+                VALUES (1, '可靠STRM', ?, 0, datetime('now'))
+                """,
+                (completion["magnet"],),
+            )
+            connection.execute(
+                """
+                INSERT INTO offline_submission
+                    (magnet, title, save_path, completed_at, created_at)
+                VALUES (?, '可靠STRM', '/AV/测试', NULL, datetime('now'))
+                """,
+                (completion["magnet"],),
+            )
+        try:
+            generate_strm_file(
+                [
+                    {
+                        "save_path": "/AV/测试",
+                        "folder_name": "IPZ-266",
+                        "file_name": "IPZ-266.mp4",
+                        "image_path": "",
+                        "completion": completion,
+                    }
+                ]
+            )
+            with sqlite3.connect(self.db_path) as connection:
+                source = connection.execute(
+                    "SELECT is_download FROM sehua_data WHERE id = 1"
+                ).fetchone()
+                submission = connection.execute(
+                    "SELECT completed_at FROM offline_submission WHERE magnet = ?",
+                    (completion["magnet"],),
+                ).fetchone()
+            self.assertEqual(source[0], 1)
+            self.assertIsNotNone(submission[0])
+            target = strm_root / "AV" / "测试" / "IPZ-266" / "IPZ-266.strm"
+            self.assertEqual(
+                target.read_text(encoding="utf-8"),
+                "/115/AV/测试/IPZ-266/IPZ-266.mp4",
+            )
+        finally:
+            init.bot_config = original_config
+
+    def test_generate_strm_failure_does_not_mark_source_complete(self):
+        from app.core.offline_task_retry import generate_strm_file
+
+        invalid_root = Path(self.temp_dir.name) / "not-a-directory"
+        invalid_root.write_text("file", encoding="utf-8")
+        original_config = init.bot_config
+        init.bot_config = {
+            **original_config,
+            "strm_mode": "strm_302",
+            "strm_root": str(invalid_root),
+            "openlist_root": "/115",
+        }
+        completion = {
+            "table": "javbus",
+            "id": 9001,
+            "magnet": "magnet:?xt=strm-failure",
+        }
+        with sqlite3.connect(self.db_path) as connection:
+            connection.execute(
+                """
+                INSERT INTO javbus
+                    (id, title, magnet, is_download, created_at)
+                VALUES (?, '失败STRM', ?, 0, datetime('now'))
+                """,
+                (completion["id"], completion["magnet"]),
+            )
+        try:
+            with self.assertRaises(RuntimeError):
+                generate_strm_file(
+                    [
+                        {
+                            "save_path": "/AV/测试",
+                            "folder_name": "失败",
+                            "file_name": "失败.mp4",
+                            "image_path": "",
+                            "completion": completion,
+                        }
+                    ]
+                )
+            with sqlite3.connect(self.db_path) as connection:
+                source = connection.execute(
+                    "SELECT is_download FROM javbus WHERE id = ?",
+                    (completion["id"],),
+                ).fetchone()
+            self.assertEqual(source[0], 0)
+        finally:
+            init.bot_config = original_config
+
+    def test_strm_generation_rejects_missing_completed_task_files(self):
+        from app.core.offline_task_retry import generate_strm_file
+
+        original_config = init.bot_config
+        init.bot_config = {
+            **original_config,
+            "strm_mode": "strm_302",
+            "strm_root": str(Path(self.temp_dir.name) / "missing-files"),
+        }
+        completion = {
+            "table": "sehua_data",
+            "id": 777,
+            "magnet": "magnet:?xt=missing-strm-file",
+        }
+        with sqlite3.connect(self.db_path) as connection:
+            connection.execute(
+                """
+                INSERT INTO sehua_data
+                    (id, title, magnet, is_download, created_at)
+                VALUES (?, '缺失文件', ?, 0, datetime('now'))
+                """,
+                (completion["id"], completion["magnet"]),
+            )
+        try:
+            with self.assertRaisesRegex(RuntimeError, "未找到可生成"):
+                generate_strm_file(
+                    [],
+                    [{"task": {"file_id": "completed-task"}, "completion": completion}],
+                )
+            with sqlite3.connect(self.db_path) as connection:
+                source = connection.execute(
+                    "SELECT is_download FROM sehua_data WHERE id = ?",
+                    (completion["id"],),
+                ).fetchone()
+            self.assertEqual(source[0], 0)
+        finally:
+            init.bot_config = original_config
+
+    def test_empty_strm_write_list_is_rejected(self):
+        from app.handlers.download_handler import create_strm_file
+
+        original_config = init.bot_config
+        init.bot_config = {
+            **original_config,
+            "strm_mode": "strm_302",
+            "strm_root": str(Path(self.temp_dir.name) / "empty-write"),
+        }
+        try:
+            with self.assertRaisesRegex(RuntimeError, "没有找到视频"):
+                create_strm_file("/AV/测试/Empty", [])
+        finally:
+            init.bot_config = original_config
+
+    def test_strm_sync_updates_only_strm_files_and_persists_result(self):
+        from app.web.services.strm_sync import (
+            get_sync_job,
+            start_sync_job,
+        )
+
+        strm_root = Path(self.temp_dir.name) / "strm"
+        sync_root = strm_root / "影视" / "电影"
+        sync_root.mkdir(parents=True)
+        (sync_root / "old.strm").write_text("stale", encoding="utf-8")
+        (sync_root / "metadata.nfo").write_text("keep", encoding="utf-8")
+        (sync_root / "movie.strm").write_text("old", encoding="utf-8")
+        original_openapi = init.openapi_115
+        original_config = init.bot_config
+        init.bot_config = {
+            **original_config,
+            "strm_mode": "strm_302",
+            "strm_root": str(strm_root),
+            "openlist_root": "/115",
+            "category_folder": [
+                {
+                    "name": "movies",
+                    "display_name": "电影",
+                    "path_map": [{"name": "电影", "path": "/影视/电影"}],
+                }
+            ],
+        }
+
+        class FakeOpenApi:
+            request_count = 10
+
+            def get_sync_dir(
+                self,
+                path,
+                progress_callback=None,
+                cancel_callback=None,
+            ):
+                self.request_count += 2
+                files = ["movie.mp4", "Series/new.mkv"]
+                if progress_callback:
+                    progress_callback(len(files))
+                return files
+
+        init.openapi_115 = FakeOpenApi()
+        try:
+            job = start_sync_job("admin", "/影视/电影")
+            deadline = time.monotonic() + 3
+            latest = get_sync_job(job["id"])
+            while latest and latest["state"] in ("queued", "running"):
+                if time.monotonic() > deadline:
+                    self.fail("STRM 同步任务未在预期时间内结束")
+                time.sleep(0.02)
+                latest = get_sync_job(job["id"])
+
+            self.assertIn(latest["state"], ("completed", "completed_with_errors"))
+            self.assertEqual(latest["created_files"], 1)
+            self.assertEqual(latest["updated_files"], 1)
+            self.assertEqual(latest["deleted_files"], 1)
+            self.assertFalse((sync_root / "old.strm").exists())
+            self.assertTrue((sync_root / "metadata.nfo").exists())
+            self.assertEqual(
+                (sync_root / "movie.strm").read_text(encoding="utf-8"),
+                "/115/影视/电影/movie.mp4",
+            )
+            self.assertEqual(
+                (sync_root / "Series" / "new.strm").read_text(encoding="utf-8"),
+                "/115/影视/电影/Series/new.mkv",
+            )
+        finally:
+            init.openapi_115 = original_openapi
+            init.bot_config = original_config
+
+    def test_strm_sync_scan_failure_preserves_existing_strm(self):
+        from app.web.services.strm_sync import get_sync_job, start_sync_job
+
+        strm_root = Path(self.temp_dir.name) / "failed-scan"
+        existing = strm_root / "影视" / "电影" / "existing.strm"
+        existing.parent.mkdir(parents=True)
+        existing.write_text("keep-me", encoding="utf-8")
+        original_openapi = init.openapi_115
+        original_config = init.bot_config
+        init.bot_config = {
+            **original_config,
+            "strm_mode": "strm_302",
+            "strm_root": str(strm_root),
+            "category_folder": [
+                {
+                    "name": "movies",
+                    "display_name": "电影",
+                    "path_map": [{"name": "电影", "path": "/影视/电影"}],
+                }
+            ],
+        }
+
+        class FailingOpenApi:
+            request_count = 0
+
+            def get_sync_dir(self, *args, **kwargs):
+                raise RuntimeError("115 目录读取失败")
+
+        init.openapi_115 = FailingOpenApi()
+        try:
+            job = start_sync_job("admin", "/影视/电影")
+            deadline = time.monotonic() + 3
+            latest = get_sync_job(job["id"])
+            while latest and latest["state"] in ("queued", "running"):
+                if time.monotonic() > deadline:
+                    self.fail("失败任务未在预期时间内结束")
+                time.sleep(0.02)
+                latest = get_sync_job(job["id"])
+
+            self.assertEqual(latest["state"], "failed")
+            self.assertTrue(existing.exists())
+            self.assertEqual(existing.read_text(encoding="utf-8"), "keep-me")
+        finally:
+            init.openapi_115 = original_openapi
+            init.bot_config = original_config
+
+    def test_incremental_sync_preserves_strm_when_remote_directory_is_empty(self):
+        from app.web.services.strm_sync import get_sync_job, start_sync_job
+
+        strm_root = Path(self.temp_dir.name) / "empty-scan"
+        existing = strm_root / "影视" / "电影" / "existing.strm"
+        existing.parent.mkdir(parents=True)
+        existing.write_text("keep-me", encoding="utf-8")
+        original_openapi = init.openapi_115
+        original_config = init.bot_config
+        init.bot_config = {
+            **original_config,
+            "strm_mode": "strm_302",
+            "strm_root": str(strm_root),
+            "category_folder": [
+                {
+                    "name": "movies",
+                    "display_name": "电影",
+                    "path_map": [{"name": "电影", "path": "/影视/电影"}],
+                }
+            ],
+        }
+
+        class EmptyOpenApi:
+            request_count = 0
+
+            def get_sync_dir(self, *args, **kwargs):
+                return []
+
+        init.openapi_115 = EmptyOpenApi()
+        try:
+            job = start_sync_job("admin", "/影视/电影")
+            deadline = time.monotonic() + 3
+            latest = get_sync_job(job["id"])
+            while latest and latest["state"] in ("queued", "running"):
+                if time.monotonic() > deadline:
+                    self.fail("空目录增量同步未在预期时间内结束")
+                time.sleep(0.02)
+                latest = get_sync_job(job["id"])
+
+            self.assertEqual(latest["state"], "completed_with_errors")
+            self.assertTrue(existing.exists())
+            self.assertEqual(existing.read_text(encoding="utf-8"), "keep-me")
+        finally:
+            init.openapi_115 = original_openapi
+            init.bot_config = original_config
+
+    def test_unstable_remote_scan_preserves_stale_strm(self):
+        from app.web.services.strm_sync import get_sync_job, start_sync_job
+
+        strm_root = Path(self.temp_dir.name) / "unstable-scan"
+        sync_root = strm_root / "影视" / "电影"
+        sync_root.mkdir(parents=True)
+        stale = sync_root / "stale.strm"
+        stale.write_text("/115/影视/电影/stale.mp4", encoding="utf-8")
+        original_openapi = init.openapi_115
+        original_config = init.bot_config
+        init.bot_config = {
+            **original_config,
+            "strm_mode": "strm_302",
+            "strm_root": str(strm_root),
+            "category_folder": [
+                {
+                    "name": "movies",
+                    "display_name": "电影",
+                    "path_map": [{"name": "电影", "path": "/影视/电影"}],
+                }
+            ],
+        }
+
+        class UnstableOpenApi:
+            request_count = 0
+
+            def __init__(self):
+                self.calls = 0
+
+            def get_sync_dir(self, *args, **kwargs):
+                self.calls += 1
+                return ["current.mp4"] if self.calls == 1 else ["current.mp4", "new.mp4"]
+
+        init.openapi_115 = UnstableOpenApi()
+        try:
+            job = start_sync_job("admin", "/影视/电影")
+            deadline = time.monotonic() + 3
+            latest = get_sync_job(job["id"])
+            while latest and latest["state"] in ("queued", "running"):
+                if time.monotonic() > deadline:
+                    self.fail("不稳定扫描任务未在预期时间内结束")
+                time.sleep(0.02)
+                latest = get_sync_job(job["id"])
+
+            self.assertEqual(latest["state"], "completed_with_errors")
+            self.assertTrue(stale.exists())
+            self.assertTrue(any("两次扫描之间发生变化" in item["error"] for item in latest["detail"]))
+        finally:
+            init.openapi_115 = original_openapi
+            init.bot_config = original_config
+
     def test_sehua_data_uses_cursor_pagination_and_exports_only_magnets(self):
         with sqlite3.connect(self.db_path) as connection:
             connection.executemany(
@@ -294,7 +813,7 @@ class WebConsoleServiceTest(unittest.TestCase):
         )
 
     def test_auth_and_log_redaction(self):
-        self.assertEqual(get_version(), "v3.5.0")
+        self.assertEqual(get_version(), "v3.5.2")
         self.assertTrue(validate_credentials("admin", "test-password"))
         self.assertFalse(validate_credentials("admin", "wrong"))
         token = _sign({"username": "admin", "expires_at": 4102444800})

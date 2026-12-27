@@ -6,8 +6,10 @@ from telegram.ext import ContextTypes, CommandHandler, ConversationHandler, \
 from telegram.error import TelegramError
 from telegram.helpers import escape_markdown
 import init
+import os
 import re
 import time
+import uuid
 from pathlib import Path
 from app.utils.cover_capture import get_movie_cover_by_api, get_series_cover_by_api
 from app.utils.message_queue import add_task_to_queue
@@ -373,50 +375,50 @@ def create_strm_file(new_name, file_list):
     strm_mode = init.bot_config.get('strm_mode', 'disable')
     # 检查是否需要创建软链
     if strm_mode == "disable":
-        return
-    try:
-        init.logger.debug(f"Original new_name: {new_name}")
+        return 0
+    if not file_list:
+        raise RuntimeError(f"STRM 已启用，但目录中没有找到视频: {new_name}")
+    init.logger.debug(f"Original new_name: {new_name}")
 
-        # 获取根目录
-        cd2_mount_root = Path(init.bot_config.get('mount_root', '/CloudNAS/115'))
-        strm_root = Path(init.bot_config.get('strm_root', '/media/115'))
+    cd2_mount_root = Path(init.bot_config.get('mount_root', '/CloudNAS/115'))
+    strm_root = Path(init.bot_config.get('strm_root', '/media/115'))
 
-        # 构建目标路径和 .strm 文件的路径
-        relative_path = Path(new_name).relative_to(Path(new_name).anchor)
-        cd2_mount_path = cd2_mount_root.joinpath(relative_path)
-        strm_path = strm_root.joinpath(relative_path)
+    relative_path = Path(new_name).relative_to(Path(new_name).anchor)
+    cd2_mount_path = cd2_mount_root.joinpath(relative_path)
+    strm_path = strm_root.joinpath(relative_path)
 
-        # 日志输出以验证路径
-        init.logger.debug(f"cd2_mount_root: {cd2_mount_root}")
-        init.logger.debug(f"strm_root: {strm_root}")
-        init.logger.debug(f"cd2_mount_path: {cd2_mount_path}")
-        init.logger.debug(f"strm_path: {strm_path}")
+    init.logger.debug(f"cd2_mount_root: {cd2_mount_root}")
+    init.logger.debug(f"strm_root: {strm_root}")
+    init.logger.debug(f"cd2_mount_path: {cd2_mount_path}")
+    init.logger.debug(f"strm_path: {strm_path}")
 
-        # 确保 strm_path 路径存在
-        if not strm_path.exists():
-            strm_path.mkdir(parents=True, exist_ok=True)
+    strm_path.mkdir(parents=True, exist_ok=True)
+    written = 0
+    for file in file_list:
+        target_file = strm_path / (Path(file).stem + ".strm")
+        if strm_mode == "strm_local":
+            mkv_file = cd2_mount_path / file
+        else:
+            mkv_file = Path(
+                init.bot_config.get('openlist_root', '/115')
+            ) / relative_path / Path(file)
 
-        # 遍历文件列表，创建 .strm 文件
-        for file in file_list:
-            target_file = strm_path / (Path(file).stem + ".strm")
-            if strm_mode == "strm_local":
-                mkv_file = cd2_mount_path / file
-            else:
-                mkv_file = Path(init.bot_config.get('openlist_root', '/115')) / relative_path / (Path(file))
+        temporary_file = target_file.with_name(
+            f".{target_file.name}.{uuid.uuid4().hex}.tmp"
+        )
+        try:
+            temporary_file.write_text(str(mkv_file), encoding="utf-8")
+            os.replace(temporary_file, target_file)
+            written += 1
+            init.logger.info(
+                f"strm文件创建成功，{target_file} -> {mkv_file}"
+            )
+        except Exception:
+            if temporary_file.exists():
+                temporary_file.unlink()
+            raise
 
-            # 日志输出以验证 .strm 文件和目标文件
-            init.logger.debug(f"target_file (.strm): {target_file}")
-            init.logger.debug(f"mkv_file (.mp4): {mkv_file}")
-
-            # 如果原始文件存在，写入 .strm 文件
-            # if mkv_file.exists():
-            with target_file.open('w', encoding='utf-8') as f:
-                f.write(str(mkv_file))
-                init.logger.info(f"strm文件创建成功，{target_file} -> {mkv_file}")
-            # else:
-            #     init.logger.info(f"原始视频文件[{mkv_file}]不存在！")
-    except Exception as e:
-        init.logger.info(f"Error creating .strm files: {e}")
+    return written
 
 
 def notice_emby_scan_library(path):
@@ -447,13 +449,19 @@ def notice_emby_scan_library(path):
             }
         ]
     }
-    emby_response = requests.post(url, headers=headers, json=data)
-    if emby_response.text == "":
+    emby_response = requests.post(
+        url,
+        headers=headers,
+        json=data,
+        timeout=(5, 15),
+    )
+    if emby_response.ok:
         init.logger.info("通知Emby扫库成功！")
         return True
-    else:
-        init.logger.error(f"通知Emby扫库失败：{emby_response}")
-        return False
+    init.logger.error(
+        f"通知Emby扫库失败：{emby_response.status_code} {emby_response.text}"
+    )
+    return False
 
 
 def save_failed_download_to_db(title, magnet, save_path):
@@ -1018,8 +1026,9 @@ async def handle_manual_rename(update: Update, context: ContextTypes.DEFAULT_TYP
             chat_id=update.effective_chat.id,
             text=message
         )
-        # 重命名失败时清理当前下载目录，避免留下重复资源。
-        init.openapi_115.delete_single_file(final_path)
+        init.logger.warning(
+            f"重命名失败，保留源目录等待人工处理: {final_path}"
+        )
         context.user_data.pop("rename_data", None)
     except Exception as e:
         init.logger.error(f"重命名处理失败: {e}")

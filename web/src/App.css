@@ -770,6 +770,34 @@
   width: 100%;
 }
 
+.strm-sync-settings {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 220px;
+  gap: 16px;
+}
+
+.strm-sync-settings > div {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.strm-sync-note {
+  margin-top: 14px;
+}
+
+.strm-sync-progress {
+  max-width: 860px;
+}
+
+.strm-sync-errors {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 4px 12px;
+}
+
 .subscription-rules {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

@@ -189,11 +189,20 @@ def _resource_selects(connection: sqlite3.Connection) -> list[str]:
             WHERE {VALID_OFFLINE_TASK_SQL}
             """
         )
+    if "offline_submission_archive" in tables:
+        selects.append(
+            f"""
+            SELECT magnet AS resource_key, title, save_path, created_at,
+                   'ignored' AS status, 'offline_archive' AS source
+            FROM offline_submission_archive
+            WHERE {VALID_OFFLINE_TASK_SQL}
+            """
+        )
     if "offline_task" in tables:
         selects.append(
             """
             SELECT magnet AS resource_key, title, save_path, created_at,
-                   CASE WHEN is_download = 1 THEN 'completed' ELSE 'pending' END AS status,
+                   CASE WHEN is_download = 1 THEN 'completed' ELSE 'unsubmitted' END AS status,
                    'offline_legacy' AS source
             FROM offline_task
             """
@@ -202,7 +211,7 @@ def _resource_selects(connection: sqlite3.Connection) -> list[str]:
         selects.append(
             f"""
             SELECT magnet AS resource_key, title, '{av_path}' AS save_path, created_at,
-                   CASE WHEN is_download = 1 THEN 'completed' ELSE 'pending' END AS status,
+                   CASE WHEN is_download = 1 THEN 'completed' ELSE 'unsubmitted' END AS status,
                    'av_daily' AS source
             FROM av_daily_update
             """
@@ -217,7 +226,7 @@ def _resource_selects(connection: sqlite3.Connection) -> list[str]:
                 f"""
                 SELECT {resource_column} AS resource_key, title, {directory_column} AS save_path,
                        created_at,
-                       CASE WHEN is_download = 1 THEN 'completed' ELSE 'pending' END AS status,
+                       CASE WHEN is_download = 1 THEN 'completed' ELSE 'unsubmitted' END AS status,
                        '{table}' AS source
                 FROM {table}
                 """
@@ -227,7 +236,7 @@ def _resource_selects(connection: sqlite3.Connection) -> list[str]:
             """
             SELECT download_url AS resource_key, movie_name AS title,
                    category_folder AS save_path, created_at,
-                   CASE WHEN is_download = 1 THEN 'completed' ELSE 'pending' END AS status,
+                   CASE WHEN is_download = 1 THEN 'completed' ELSE 'unsubmitted' END AS status,
                    'movie' AS source
             FROM sub_movie
             WHERE is_delete = 0
@@ -258,8 +267,9 @@ def _resource_rows(days: int) -> list[dict[str, Any]]:
                        ORDER BY
                            CASE status
                            WHEN 'completed' THEN 4
-                               WHEN 'manual' THEN 2
-                           WHEN 'pending' THEN 1
+                           WHEN 'manual' THEN 3
+                           WHEN 'pending' THEN 2
+                           WHEN 'ignored' THEN 1
                            ELSE 0
                            END DESC,
                            created_at DESC
@@ -299,10 +309,24 @@ def get_dashboard_summary(days: int = 30, bucket: str = "day") -> dict[str, Any]
     rows = _resource_rows(days)
     by_status: dict[str, int] = defaultdict(int)
     by_directory: dict[str, dict[str, int]] = defaultdict(
-        lambda: {"total": 0, "completed": 0, "pending": 0, "manual": 0}
+        lambda: {
+            "total": 0,
+            "completed": 0,
+            "pending": 0,
+            "manual": 0,
+            "ignored": 0,
+            "unsubmitted": 0,
+        }
     )
     time_series: dict[str, dict[str, int]] = defaultdict(
-        lambda: {"total": 0, "completed": 0, "pending": 0, "manual": 0}
+        lambda: {
+            "total": 0,
+            "completed": 0,
+            "pending": 0,
+            "manual": 0,
+            "ignored": 0,
+            "unsubmitted": 0,
+        }
     )
     directory_time: dict[tuple[str, str], int] = defaultdict(int)
 
@@ -329,6 +353,7 @@ def get_dashboard_summary(days: int = 30, bucket: str = "day") -> dict[str, Any]
             "pending": by_status["pending"],
             "manual": by_status["manual"],
             "ignored": by_status["ignored"],
+            "unsubmitted": by_status["unsubmitted"],
             "completion_rate": round(completed / total * 100, 1) if total else 0,
             "directories": len(by_directory),
         },

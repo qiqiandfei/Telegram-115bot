@@ -4,6 +4,7 @@ import time
 import os
 import asyncio
 import shutil
+import uuid
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from app.utils.sqlitelib import *
@@ -294,6 +295,18 @@ def mark_submission_completed(magnet):
         )
 
 
+def _mark_source_completed(table: str, row_id: int, magnet: str | None) -> None:
+    if table not in {"sehua_data", "av_daily_update", "t66y", "javbus"}:
+        raise ValueError(f"不支持的完成来源: {table}")
+    with SqlLiteLib() as sqlite:
+        sqlite.execute_sql(
+            f"UPDATE {table} SET is_download=1 WHERE id=?",
+            (row_id,),
+        )
+    if magnet:
+        mark_submission_completed(magnet)
+
+
 def notify_manual_intervention():
     if not _manual_intervention_magnets:
         return
@@ -400,7 +413,7 @@ def sehua_offline():
             offline_groups = create_offline_group_by_save_path(results)
             if offline_groups is None:
                 init.logger.warn("离线配额不足，跳过新任务提交")
-                continue
+                offline_groups = {}
             if offline_groups:
                 for save_path, batches in offline_groups.items():
                     # 按年月分类存储
@@ -416,10 +429,23 @@ def sehua_offline():
                 init.logger.info(
                     f"[涩花][{section_name}]板块没有可新提交的离线任务"
                 )
-                continue
+            final_save_path = add_year_month_to_path(
+                init.bot_config.get('sehua_spider', {}).get('sort_by_year_month', False),
+                save_path,
+            )
+            if final_save_path not in save_path_list:
+                save_path_list.append(final_save_path)
+            for item in results:
+                item_save_path = add_year_month_to_path(
+                    init.bot_config.get('sehua_spider', {}).get('sort_by_year_month', False),
+                    item['save_path'],
+                )
+                if item_save_path not in save_path_list:
+                    save_path_list.append(item_save_path)
 
     # 等待离线完成
-    time.sleep(300)
+    if submitted_magnets:
+        time.sleep(300)
     domestic_original_count = 0
     domestic_original_success = 0
     asia_censored_count = 0
@@ -458,9 +484,26 @@ def sehua_offline():
                 sehua_success_proccesser(item, save_path, task, success_counters)
                 images.append(item['image_path'])
                 if section_name == '国产原创':
-                    success_task.append({"task": task, "save_path": save_path, "image_path": item['image_path']})
+                    success_task.append({
+                        "task": task,
+                        "save_path": save_path,
+                        "image_path": item['image_path'],
+                        "completion": {
+                            "table": "sehua_data",
+                            "id": item["id"],
+                            "magnet": item["magnet"],
+                        },
+                    })
                 else:
-                    success_task.append({"task": task, "save_path": save_path})
+                    success_task.append({
+                        "task": task,
+                        "save_path": save_path,
+                        "completion": {
+                            "table": "sehua_data",
+                            "id": item["id"],
+                            "magnet": item["magnet"],
+                        },
+                    })
             else:
                 init.logger.warn(
                     f"{item['title']} 尚未完成，保留运行中的115任务 "
@@ -511,7 +554,10 @@ def sehua_offline():
     for path in save_path_list:
         init.openapi_115.auto_clean_all(path)
         result = init.openapi_115.find_all_voideos(path, success_task, time_stamp)
-        generate_strm_file(result)
+        generate_strm_file(
+            result,
+            [item for item in success_task if item.get("save_path") == path],
+        )
     
     cleanup_terminal_offline_tasks()
     
@@ -544,13 +590,6 @@ def sehua_success_proccesser(item, save_path, task, success_list):
     pub_url = item['pub_url']
     image_path = item['image_path']
 
-    # 更新数据库状态
-    with SqlLiteLib() as sqlite:
-        sql_update = "UPDATE sehua_data SET is_download=1 WHERE id=?"
-        params_update = (id,)
-        sqlite.execute_sql(sql_update, params_update)
-    mark_submission_completed(magnet)
-    
     init.logger.info(f"{title} 离线下载成功！")
     
     # 更新成功计数器
@@ -629,7 +668,7 @@ def av_daily_offline():
     create_offline_url_list = create_offline_url(update_list)
     if create_offline_url_list is None:
         init.logger.warn("没有生成任何离线任务，可能是离线配额不足~")
-        return
+        create_offline_url_list = []
     save_path = init.bot_config.get('av_daily_update', {}).get('save_path', '/AV/日更')
     # 按年月分类存储
     save_path = add_year_month_to_path(init.bot_config.get('av_daily_update', {}).get('sort_by_year_month', False), save_path)
@@ -642,10 +681,10 @@ def av_daily_offline():
             )
     else:
         init.logger.info("AV日更没有可新提交的离线任务")
-        return
     
     # 等待离线完成
-    time.sleep(300)
+    if submitted_magnets:
+        time.sleep(300)
     # 获取离线任务状态
     offline_task_status = init.openapi_115.get_offline_tasks()
     update_list = _postcheck_items(
@@ -659,7 +698,15 @@ def av_daily_offline():
         if task:
             if is_offline_task_completed(task):
                 av_daily_success_proccesser(item, task, save_path)
-                success_task.append({"task": task, "save_path": save_path})
+                success_task.append({
+                    "task": task,
+                    "save_path": save_path,
+                    "completion": {
+                        "table": "av_daily_update",
+                        "id": item["id"],
+                        "magnet": item["magnet"],
+                    },
+                })
                 item['success'] = True
             else:
                 init.logger.warn(
@@ -687,19 +734,15 @@ def av_daily_offline():
     init.openapi_115.auto_clean_all(save_path)
     # 创建软链
     result = init.openapi_115.find_all_voideos(save_path, success_task, time_stamp)
-    generate_strm_file(result)
+    generate_strm_file(
+        result,
+        [item for item in success_task if item.get("save_path") == save_path],
+    )
     
     cleanup_terminal_offline_tasks()
     
     
 def av_daily_success_proccesser(item, task, save_path):
-    
-    # 更新数据库状态
-    with SqlLiteLib() as sqlite:
-        sql_update = "UPDATE av_daily_update SET is_download=1 WHERE id=?"
-        params_update = (item['id'],)
-        sqlite.execute_sql(sql_update, params_update)
-    mark_submission_completed(item['magnet'])
     
     init.logger.info(f"{item['av_number'].upper()} 离线下载完成！")
     
@@ -870,7 +913,7 @@ def t66y_offline():
         offline_groups = create_offline_group_by_save_path(results)
         if offline_groups is None:
             init.logger.warn("离线配额不足，跳过新任务提交")
-            return
+            offline_groups = {}
         if offline_groups:
             for save_path, batches in offline_groups.items():
                 # 按年月分类存储
@@ -884,10 +927,17 @@ def t66y_offline():
                     )
         else:
             init.logger.info("t66y没有可新提交的离线任务")
-            return
+        for item in results:
+            final_save_path = add_year_month_to_path(
+                init.bot_config.get('rsshub', {}).get('t66y', {}).get('sort_by_year_month', False),
+                item['save_path'],
+            )
+            if final_save_path not in save_path_list:
+                save_path_list.append(final_save_path)
 
     # 等待离线完成
-    time.sleep(300)
+    if submitted_magnets:
+        time.sleep(300)
     
     # 统计各板块成功数
     section_stats = {} # {section_name: {'total': 0, 'success': 0}}
@@ -915,7 +965,15 @@ def t66y_offline():
         if task:
             if is_offline_task_completed(task):
                 t66y_success_proccesser(item, save_path, task)
-                success_task.append({"task": task, "save_path": save_path})
+                success_task.append({
+                    "task": task,
+                    "save_path": save_path,
+                    "completion": {
+                        "table": "t66y",
+                        "id": item["id"],
+                        "magnet": item["magnet"],
+                    },
+                })
                 section_stats[section_name]['success'] += 1
             else:
                 init.logger.warn(
@@ -950,7 +1008,10 @@ def t66y_offline():
         init.openapi_115.auto_clean_all(path, clean_empty_dir=True)
         # 创建软链
         result = init.openapi_115.find_all_voideos(path, success_task, time_stamp)
-        generate_strm_file(result)
+        generate_strm_file(
+            result,
+            [item for item in success_task if item.get("save_path") == path],
+        )
         
     cleanup_terminal_offline_tasks()
 
@@ -964,13 +1025,6 @@ def t66y_success_proccesser(item, save_path, task):
     pub_url = item['pub_url']
     pub_date = item['publish_date']
     
-    # 更新数据库状态
-    with SqlLiteLib() as sqlite:
-        sql_update = "UPDATE t66y SET is_download=1 WHERE id=?"
-        params_update = (id,)
-        sqlite.execute_sql(sql_update, params_update)
-    mark_submission_completed(magnet)
-        
     init.logger.info(f"{title} 离线下载成功！")
     
     # 发送通知
@@ -1018,7 +1072,7 @@ def javbus_offline():
         offline_groups = create_offline_group_by_save_path(results)
         if offline_groups is None:
             init.logger.warn("离线配额不足，跳过新任务提交")
-            return
+            offline_groups = {}
         if offline_groups:
             for save_path, batches in offline_groups.items():
                 # 按年月分类存储
@@ -1032,10 +1086,17 @@ def javbus_offline():
                     )
         else:
             init.logger.info("JavBus没有可新提交的离线任务")
-            return
+        for item in results:
+            final_save_path = add_year_month_to_path(
+                init.bot_config.get('rsshub', {}).get('javbus', {}).get('sort_by_year_month', False),
+                item['save_path'],
+            )
+            if final_save_path not in save_path_list:
+                save_path_list.append(final_save_path)
 
     # 等待离线完成
-    time.sleep(300)
+    if submitted_magnets:
+        time.sleep(300)
 
     # 获取离线任务状态
     offline_task_status = init.openapi_115.get_offline_tasks()
@@ -1055,7 +1116,16 @@ def javbus_offline():
         if task:
             if is_offline_task_completed(task):
                 javbus_success_proccesser(item, save_path, task)
-                success_task.append({"task": task, "save_path": save_path})
+                success_task.append({
+                    "task": task,
+                    "save_path": save_path,
+                    "image_path": image_path,
+                    "completion": {
+                        "table": "javbus",
+                        "id": item["id"],
+                        "magnet": item["magnet"],
+                    },
+                })
                 total_success += 1
                 images.append(image_path)
             else:
@@ -1081,7 +1151,10 @@ def javbus_offline():
         init.openapi_115.auto_clean_all(path)
         # 创建软链
         result = init.openapi_115.find_all_voideos(path, success_task, time_stamp)
-        generate_strm_file(result)
+        generate_strm_file(
+            result,
+            [item for item in success_task if item.get("save_path") == path],
+        )
         
     # 删除本地临时文件
     del_images(images)
@@ -1095,13 +1168,6 @@ def javbus_success_proccesser(item, save_path, task):
     movie_info = item['movie_info']
     poster_url = item['poster_url']
     
-    # 更新数据库状态
-    with SqlLiteLib() as sqlite:
-        sql_update = "UPDATE javbus SET is_download=1 WHERE id=?"
-        params_update = (id,)
-        sqlite.execute_sql(sql_update, params_update)
-    mark_submission_completed(item['magnet'])
-        
     init.logger.info(f"{title} 离线下载成功！")
     
     # 发送通知
@@ -1114,15 +1180,34 @@ def javbus_success_proccesser(item, save_path, task):
             push2aria2(f"{save_path}/{task['name']}", init.bot_config['allowed_user'], poster_url, message)
             
             
-def generate_strm_file(result):
+def generate_strm_file(result, expected_tasks=None):
     strm_mode = init.bot_config.get('strm_mode', 'disable')
+    expected_tasks = expected_tasks or []
+    expected_completions = {
+        tuple(sorted(item["completion"].items()))
+        for item in expected_tasks
+        if item.get("completion")
+    }
     if strm_mode == 'disable':
+        for completion in expected_completions or {
+            tuple(sorted(item["completion"].items()))
+            for item in result
+            if item.get("completion")
+        }:
+            values = dict(completion)
+            _mark_source_completed(
+                values["table"],
+                int(values["id"]),
+                values.get("magnet"),
+            )
         return
     
     strm_root = init.bot_config.get('strm_root', '/media/115')
     mount_root = init.bot_config.get('mount_root', '/CloudNAS/115')
     openlist_root = init.bot_config.get('openlist_root', '/115')
 
+    completions = []
+    errors = []
     for item in result:
         try:
             save_path = item['save_path']
@@ -1159,12 +1244,44 @@ def generate_strm_file(result):
             else:
                 real_path = os.path.normpath(f"{openlist_root}/{save_path}/{folder_name}/{file_name}")
                 
-            with open(strm_file_path, 'w', encoding='utf-8') as f:
-                f.write(real_path)
-            init.logger.info(f"已创建STRM文件: {strm_file_path}，内容: {real_path}")
+            temporary_path = strm_file_path.with_name(
+                f".{strm_file_path.name}.{uuid.uuid4().hex}.tmp"
+            )
+            try:
+                temporary_path.write_text(real_path, encoding="utf-8")
+                os.replace(temporary_path, strm_file_path)
+            finally:
+                if temporary_path.exists():
+                    temporary_path.unlink()
+            if init.logger:
+                init.logger.info(
+                    f"已创建STRM文件: {strm_file_path}，内容: {real_path}"
+                )
+            completion = item.get("completion")
+            if completion and completion not in completions:
+                completions.append(completion)
             
         except Exception as e:
-            init.logger.error(f"创建STRM文件失败 [{item.get('file_name', '')}]: {e}")
+            if init.logger:
+                init.logger.error(
+                    f"创建STRM文件失败 [{item.get('file_name', '')}]: {e}"
+                )
+            errors.append(e)
+
+    if errors:
+        raise RuntimeError(f"{len(errors)} 个 STRM 文件生成失败") from errors[0]
+    completed_keys = {tuple(sorted(item.items())) for item in completions}
+    missing = expected_completions - completed_keys
+    if missing:
+        raise RuntimeError(
+            f"有 {len(missing)} 个已完成115任务未找到可生成的 STRM 文件"
+        )
+    for completion in completions:
+        _mark_source_completed(
+            completion["table"],
+            int(completion["id"]),
+            completion.get("magnet"),
+        )
 
 
 def add_year_month_to_path(need_add, original_path):

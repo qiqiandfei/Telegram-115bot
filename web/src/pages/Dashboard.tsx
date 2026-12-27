@@ -38,6 +38,8 @@ const statusMeta: Record<string, { color: string; label: string }> = {
   completed: { color: 'success', label: '已完成' },
   pending: { color: 'processing', label: '处理中' },
   manual: { color: 'warning', label: '需人工处理' },
+  ignored: { color: 'default', label: '已忽略' },
+  unsubmitted: { color: 'default', label: '待提交' },
 }
 
 interface Props {
@@ -144,6 +146,13 @@ export default function Dashboard({ onOpenManualTasks }: Props) {
           data: paths.map((path) => lookup.get(path)?.manual ?? 0),
           itemStyle: { color: '#faad14' },
         },
+        {
+          name: '待提交',
+          type: 'bar',
+          stack: 'status',
+          data: paths.map((path) => lookup.get(path)?.unsubmitted ?? 0),
+          itemStyle: { color: '#8c98aa' },
+        },
       ],
     }
   }, [data])
@@ -165,6 +174,7 @@ export default function Dashboard({ onOpenManualTasks }: Props) {
     { title: '已完成', dataIndex: 'completed', key: 'completed' },
     { title: '处理中', dataIndex: 'pending', key: 'pending' },
     { title: '需人工', dataIndex: 'manual', key: 'manual' },
+    { title: '待提交', dataIndex: 'unsubmitted', key: 'unsubmitted' },
   ]
 
   if (loading && !data) {

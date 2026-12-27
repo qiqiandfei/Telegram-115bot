@@ -54,6 +54,12 @@ from app.web.services.sehua_data import (
     iter_sehua_magnets,
     send_sehua_export_to_telegram,
 )
+from app.web.services.strm_sync import (
+    cancel_sync_job,
+    get_recent_sync_jobs,
+    get_sync_directories,
+    start_sync_job,
+)
 
 router = APIRouter()
 
@@ -92,6 +98,11 @@ class SehuaExportRequest(BaseModel):
     title: str = Field(default="", max_length=200)
     date_from: str = Field(default="", pattern=r"^(?:\d{4}-\d{2}-\d{2})?$")
     date_to: str = Field(default="", pattern=r"^(?:\d{4}-\d{2}-\d{2})?$")
+
+
+class StrmSyncStartRequest(BaseModel):
+    directory: str = Field(min_length=1, max_length=1000)
+    mode: Literal["incremental", "rebuild"] = "incremental"
 
 
 @router.get("/auth/session")
@@ -134,6 +145,62 @@ def login(payload: LoginRequest, response: Response, request: Request):
 def logout(response: Response, _: str = Depends(require_session)):
     clear_session_cookie(response)
     return {"authenticated": False}
+
+
+@router.get("/strm-sync/directories")
+def strm_sync_directories(_: str = Depends(require_session)):
+    return {
+        "items": get_sync_directories(),
+        "strm_mode": str(init.bot_config.get("strm_mode", "disable")),
+    }
+
+
+@router.get("/strm-sync/jobs")
+def strm_sync_jobs(_: str = Depends(require_session)):
+    return {"items": get_recent_sync_jobs()}
+
+
+@router.post("/strm-sync/jobs")
+def start_strm_sync(
+    payload: StrmSyncStartRequest,
+    username: str = Depends(require_session),
+):
+    try:
+        job = start_sync_job(
+            username,
+            payload.directory,
+            payload.mode,
+            source="web",
+        )
+    except (RuntimeError, ValueError) as error:
+        return JSONResponse(status_code=409, content={"detail": str(error)})
+    _record_audit(
+        username,
+        "strm_sync.start",
+        payload.directory,
+        "started",
+        {"job_id": job["id"], "mode": payload.mode},
+    )
+    return job
+
+
+@router.post("/strm-sync/jobs/{job_id}/cancel")
+def cancel_strm_sync(
+    job_id: str,
+    username: str = Depends(require_session),
+):
+    try:
+        job = cancel_sync_job(job_id)
+    except ValueError as error:
+        return JSONResponse(status_code=404, content={"detail": str(error)})
+    _record_audit(
+        username,
+        "strm_sync.cancel",
+        job["directory"],
+        "requested",
+        {"job_id": job_id},
+    )
+    return job
 
 
 @router.get("/dashboard/summary")

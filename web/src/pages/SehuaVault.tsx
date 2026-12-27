@@ -134,11 +134,21 @@ export default function SehuaVault() {
       key: 'title',
       width: 380,
       ellipsis: true,
-      render: (title: string | null) => (
-        <Text ellipsis={{ tooltip: title || '未命名资源' }}>
-          {title || '未命名资源'}
-        </Text>
-      ),
+      render: (title: string | null, record) => {
+        const displayTitle = title || '未命名资源'
+        return record.pub_url ? (
+          <a
+            className="task-source-link"
+            href={record.pub_url}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            <Text ellipsis={{ tooltip: displayTitle }}>{displayTitle}</Text>
+          </a>
+        ) : (
+          <Text ellipsis={{ tooltip: displayTitle }}>{displayTitle}</Text>
+        )
+      },
     },
     {
       title: '类型',

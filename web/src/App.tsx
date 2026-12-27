@@ -10,6 +10,7 @@ import {
   AuditOutlined,
   LoginOutlined,
   DatabaseOutlined,
+  CloudSyncOutlined,
 } from '@ant-design/icons'
 import {
   Alert,
@@ -34,7 +35,7 @@ import './App.css'
 const { Header, Sider, Content } = Layout
 const { Text } = Typography
 
-type PageKey = 'dashboard' | 'tasks' | 'sehua-vault' | 'subscriptions' | 'logs' | 'settings' | 'telegram-session' | 'audit'
+type PageKey = 'dashboard' | 'tasks' | 'sehua-vault' | 'strm-sync' | 'subscriptions' | 'logs' | 'settings' | 'telegram-session' | 'audit'
 type ThemeMode = 'light' | 'dark'
 
 const Dashboard = lazy(() => import('./pages/Dashboard'))
@@ -45,11 +46,13 @@ const Settings = lazy(() => import('./pages/Settings'))
 const Audit = lazy(() => import('./pages/Audit'))
 const TelegramSession = lazy(() => import('./pages/TelegramSession'))
 const SehuaVault = lazy(() => import('./pages/SehuaVault'))
+const StrmSync = lazy(() => import('./pages/StrmSync'))
 
 const menuItems: MenuProps['items'] = [
   { key: 'dashboard', icon: <DashboardOutlined />, label: '资源概览' },
   { key: 'tasks', icon: <UnorderedListOutlined />, label: '任务中心' },
   { key: 'sehua-vault', icon: <DatabaseOutlined />, label: '花堂影志' },
+  { key: 'strm-sync', icon: <CloudSyncOutlined />, label: 'STRM 同步' },
   {
     type: 'divider',
   },
@@ -64,6 +67,7 @@ const pageLabels: Record<PageKey, string> = {
   dashboard: '资源概览',
   tasks: '任务中心',
   'sehua-vault': '花堂影志',
+  'strm-sync': 'STRM 同步',
   subscriptions: '订阅状态',
   logs: '运行日志',
   settings: '配置中心',
@@ -124,6 +128,7 @@ function App() {
   let content
   if (page === 'tasks') content = <Tasks key={`${refreshKey}-${taskStatus}`} initialStatus={taskStatus} />
   else if (page === 'sehua-vault') content = <SehuaVault key={refreshKey} />
+  else if (page === 'strm-sync') content = <StrmSync key={refreshKey} />
   else if (page === 'subscriptions') content = <Subscriptions key={refreshKey} />
   else if (page === 'logs') content = <Logs key={refreshKey} />
   else if (page === 'settings') content = <Settings key={refreshKey} />

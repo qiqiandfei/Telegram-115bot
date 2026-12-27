@@ -421,18 +421,21 @@ class OpenAPI_115:
             page_count = response['data'].get('page_count', 1)
             for i in range(1, page_count + 1):
                 tasks = self.get_offline_tasks_by_page(i)
-                if tasks and 'tasks' in tasks:
-                    for task in tasks['tasks']:
-                        task_list.append({
-                            'name': task['name'],
-                            'url': task['url'],
-                            'status': task['status'],
-                            'percentDone': task['percentDone'],
-                            'info_hash': task['info_hash'],
-                            'file_id': task['file_id'],               # 最终目录id
-                            'wp_path_id': task['wp_path_id'],         # 下载目录id
-                            'delete_file_id': task['delete_file_id']  # 同file_id
-                        })
+                if not isinstance(tasks, dict) or 'tasks' not in tasks:
+                    raise RuntimeError(
+                        f"获取离线任务第 {i}/{page_count} 页失败，已停止本次收尾"
+                    )
+                for task in tasks['tasks']:
+                    task_list.append({
+                        'name': task['name'],
+                        'url': task['url'],
+                        'status': task['status'],
+                        'percentDone': task['percentDone'],
+                        'info_hash': task['info_hash'],
+                        'file_id': task['file_id'],               # 最终目录id
+                        'wp_path_id': task['wp_path_id'],         # 下载目录id
+                        'delete_file_id': task['delete_file_id']  # 同file_id
+                    })
                 time.sleep(2)  # 避免请求过快
             return task_list  
         else:
@@ -440,7 +443,7 @@ class OpenAPI_115:
             if isinstance(response, dict) and response.get('code') == 40140125:
                 if response['code'] == 40140125:
                     return response
-            return None
+            raise RuntimeError(f"获取离线下载任务列表失败: {response}")
     
     
     @handle_token_expiry
@@ -1102,35 +1105,93 @@ class OpenAPI_115:
             video_list.append(file['fn'])
         return video_list
     
-    def get_sync_dir(self, path, file_type=4, offset=0, limit=1150):
-        """获取指定目录下的所有文件"""
+    def get_sync_dir(
+        self,
+        path,
+        file_type=4,
+        offset=0,
+        limit=500,
+        progress_callback=None,
+        cancel_callback=None,
+    ):
+        """递归分页获取目录下的所有视频并返回相对路径。"""
         video_list = []
         file_info = self.get_file_info(path)
         if not file_info:
-            init.logger.warn(f"获取目录信息失败: {file_info}")
-            return video_list
-        
-        # 文件类型；1.文档；2.图片；3.音乐；4.视频；5.压缩；6.应用；7.书籍
-        params = {
-            "cid": file_info['file_id'],
-            "type": file_type,
-            "limit": limit,
-            "offset": offset
-        }
-        file_list = self.get_file_list(params)
-        if not file_list:
+            raise RuntimeError(f"获取目录信息失败: {path}")
+        directories = [(str(file_info["file_id"]), Path())]
+        visited_directories = set()
+        seen_files = set()
+        unstable = False
+        while directories:
+            directory_id, relative_directory = directories.pop()
+            if directory_id in visited_directories:
+                continue
+            visited_directories.add(directory_id)
+            page_offset = offset if directory_id == str(file_info["file_id"]) else 0
+            seen_page_ids = set()
+            while True:
+                if cancel_callback and cancel_callback():
+                    return video_list
+                file_list = self.get_file_list(
+                    {
+                        "cid": directory_id,
+                        "show_dir": 1,
+                        "limit": limit,
+                        "offset": page_offset,
+                        "custom_order": 1,
+                        "o": "file_name",
+                        "asc": 1,
+                    }
+                )
+                if file_list is None:
+                    raise RuntimeError(
+                        f"获取目录文件列表失败: {relative_directory}"
+                    )
+                if not file_list:
+                    break
+                for item in file_list:
+                    if cancel_callback and cancel_callback():
+                        return video_list
+                    file_name = str(item.get("fn") or item.get("file_name") or "")
+                    file_id = str(item.get("fid") or item.get("file_id") or "")
+                    category_value = item.get("fc")
+                    if category_value is None:
+                        category_value = item.get("file_category")
+                    category = "" if category_value is None else str(category_value)
+                    if file_id and file_id in seen_page_ids:
+                        unstable = True
+                        continue
+                    if file_id:
+                        seen_page_ids.add(file_id)
+                    relative_path = relative_directory / file_name
+                    if category == "0":
+                        if not file_id:
+                            raise RuntimeError(f"目录条目缺少 ID: {relative_path}")
+                        directories.append((file_id, relative_path))
+                    elif (
+                        category == str(file_type)
+                        or Path(file_name).suffix.lower()
+                        in {
+                            ".mp4", ".mkv", ".avi", ".mov", ".wmv",
+                            ".flv", ".m4v", ".ts", ".webm",
+                        }
+                    ):
+                        if file_id and file_id in seen_files:
+                            unstable = True
+                            continue
+                        if file_id:
+                            seen_files.add(file_id)
+                        video_list.append(relative_path.as_posix())
+                if progress_callback:
+                    progress_callback(len(video_list))
+                if len(file_list) < limit:
+                    break
+                page_offset += limit
+            if unstable:
+                raise RuntimeError("115 目录列表在扫描期间发生变化，请稍后重试")
+        if not video_list:
             init.logger.warn(f"目录 {path} 中没有找到视频文件")
-            return video_list
-        
-        if len(file_list) >= limit:
-            offset += limit
-            self.get_sync_dir(path, file_type, offset, limit)
-        else:
-            for file in file_list:
-                file_info = self.get_file_info_by_id(file['pid'])
-                folder_name = file_info['file_name']
-                video_list.append(f"{folder_name}/{file['fn']}")
-
         return video_list
     
     def is_directory(self, path):
@@ -1338,6 +1399,8 @@ class OpenAPI_115:
         
         # 获取当前页的文件列表
         current_files = self.get_file_list(params)
+        if current_files is None:
+            raise RuntimeError(f"查找完成视频失败: {path}")
         
         # 如果API调用失败或没有获取到文件，说明已经到末尾或出现错误
         if not current_files:
@@ -1408,21 +1471,11 @@ class OpenAPI_115:
         }
         current_files = self.get_file_list(params)
         
-        stop_searching = False
-        
         if current_files:
             for item in current_files:
-                diff = time_stamp - item['upt']
-                # 寻找 time_stamp 前 600 秒内上传的文件（包含最新的）
-                if diff > 600:
-                    # 文件太旧，且后续更旧，停止
-                    stop_searching = True
-                    break
-                else:
-                    video_list.append({"pid": item['pid'], 'name': item['fn']})
+                video_list.append({"pid": item['pid'], 'name': item['fn']})
             
-            # 如果没有遇到太旧的文件，且当前页是满的，继续翻页
-            if not stop_searching and len(current_files) == limit:
+            if len(current_files) == limit:
                 offset += limit
                 return self.find_all_voideos(path, success_task, time_stamp, offset, video_list, limit)
         
@@ -1441,7 +1494,8 @@ class OpenAPI_115:
                         "save_path": path,
                         "folder_name": task.get('name'),
                         "file_name": video['name'],
-                        "image_path": image_path
+                        "image_path": image_path,
+                        "completion": item.get("completion") if isinstance(item, dict) else None,
                     })
                     break
         return result

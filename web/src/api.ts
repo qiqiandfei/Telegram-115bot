@@ -38,6 +38,7 @@ export interface StatusCount {
   pending: number
   manual: number
   ignored: number
+  unsubmitted: number
 }
 
 export interface DirectorySummary {
@@ -46,6 +47,8 @@ export interface DirectorySummary {
   completed: number
   pending: number
   manual: number
+  ignored: number
+  unsubmitted: number
 }
 
 export interface DashboardSummary {
@@ -57,6 +60,8 @@ export interface DashboardSummary {
     completed: number
     pending: number
     manual: number
+    ignored: number
+    unsubmitted: number
     completion_rate: number
     directories: number
   }
@@ -131,6 +136,41 @@ export interface Operation {
   message: string
   created_at: string
   updated_at: string
+}
+
+export interface StrmSyncDirectory {
+  category: string
+  name: string
+  path: string
+}
+
+export interface StrmSyncJob {
+  id: string
+  username: string
+  source: 'web' | 'telegram'
+  directory: string
+  mode: 'incremental' | 'rebuild'
+  state:
+    | 'queued'
+    | 'running'
+    | 'cancellation_requested'
+    | 'completed'
+    | 'completed_with_errors'
+    | 'cancelled'
+    | 'failed'
+  phase: string
+  message: string
+  total_files: number
+  processed_files: number
+  created_files: number
+  updated_files: number
+  deleted_files: number
+  failed_files: number
+  request_count: number
+  detail: Array<{ path: string; error: string }>
+  created_at: string
+  updated_at: string
+  finished_at: string | null
 }
 
 export interface AuditItem {
@@ -408,6 +448,32 @@ export function runSubscription(sourceId: string) {
 
 export function getOperations() {
   return request<{ items: Operation[] }>('/operations')
+}
+
+export function getStrmSyncDirectories() {
+  return request<{ items: StrmSyncDirectory[]; strm_mode: string }>(
+    '/strm-sync/directories',
+  )
+}
+
+export function getStrmSyncJobs() {
+  return request<{ items: StrmSyncJob[] }>('/strm-sync/jobs')
+}
+
+export function startStrmSync(
+  directory: string,
+  mode: 'incremental' | 'rebuild',
+) {
+  return request<StrmSyncJob>('/strm-sync/jobs', {
+    method: 'POST',
+    body: JSON.stringify({ directory, mode }),
+  })
+}
+
+export function cancelStrmSync(jobId: string) {
+  return request<StrmSyncJob>(`/strm-sync/jobs/${encodeURIComponent(jobId)}/cancel`, {
+    method: 'POST',
+  })
 }
 
 export function getAuditLogs(limit = 100) {

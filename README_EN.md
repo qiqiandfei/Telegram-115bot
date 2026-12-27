@@ -108,8 +108,10 @@ If you'd like to help improve this project, welcome to [join](https://t.me/qiqia
   - Automatic STRM file creation
 
 - 🔄 **Directory Synchronization**
-  - Automatic local symlink creation
-  - STRM file batch generation
+  - Shared background synchronization for Web Console and Telegram `/sync`
+  - Incremental reconciliation and full STRM rebuild
+  - Preserves NFO, artwork, subtitles, and other non-STRM metadata
+  - Telegram notification after completion, cancellation, or failure
   - Seamless Emby media library integration
 
 - � **Video Processing**
@@ -282,7 +284,7 @@ The Session file is replaced atomically only after the complete login succeeds. 
 
 ### Important Warning
 
-⚠️ **Synchronization Function Warning**: The `/sync` command will **delete all files in the target directory**, including metadata. Large-scale synchronization operations may trigger 115 Network Disk's risk control mechanism, please use with caution!
+⚠️ **Synchronization Note**: Telegram `/sync` and Web synchronization remove only stale `.strm` files and preserve NFO, artwork, subtitles, and other metadata. 115 directories are scanned page by page under the shared request limiter. For very large directories, run during off-peak hours and restart incrementally if 115 rate limiting pauses the job.
 
 ### License
 ```

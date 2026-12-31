@@ -235,7 +235,7 @@ class OpenAPI_115:
         tokens = self._load_token_record_from_file()
         return tokens.get('access_token', ''), tokens.get('refresh_token', '')
 
-    def verify_token(self, access_token: str = None):
+    def verify_token(self, access_token: str | None = None):
         """轻量校验指定 access_token 是否可用，不触发自动刷新。"""
         token_to_test = str(access_token or self.access_token or "").strip()
         if not token_to_test:
@@ -411,7 +411,7 @@ class OpenAPI_115:
             else "115 Token 已热更新",
         }
 
-    def refresh_access_token(self, failed_access_token: str = None):
+    def refresh_access_token(self, failed_access_token: str | None = None):
         token_lock = getattr(self, "_token_refresh_lock", None)
         if token_lock is None:
             token_lock = threading.Lock()
@@ -1479,7 +1479,7 @@ class OpenAPI_115:
         
         if fid_list:
             if not self._batch_delete_files(fid_list):
-                init.logger.error(f"目录ID[{file_id}]垃圾文件删除失败")
+                init.logger.error(f"[{path}]垃圾文件删除失败")
                 return False
             
             
@@ -1519,7 +1519,7 @@ class OpenAPI_115:
         
         if fid_list:
             if not self._batch_delete_files(fid_list):
-                init.logger.error(f"[{path}]垃圾文件删除失败")
+                init.logger.error(f"目录ID[{file_id}]垃圾文件删除失败")
                 return False
             
     
@@ -1841,7 +1841,7 @@ class OpenAPI_115:
         access_token: str,
         refresh_token: str,
         file_path: str,
-        seed_refresh_token: str = None,
+        seed_refresh_token: str | None = None,
     ):
         """原子化将access_token和refresh_token保存到文件，并保留 seed_refresh_token 指纹"""
         resolved_seed = seed_refresh_token
@@ -1884,7 +1884,7 @@ class OpenAPI_115:
             init.logger.info(f"Tokens saved to {file_path}")
         
     @staticmethod
-    def get_challenge() -> str:
+    def get_challenge() -> tuple[str, str]:
         # 生成随机字节（避免直接使用 ASCII 字符以确保安全随机性）
         random_bytes = os.urandom(64)
         # 转换为 URL-safe Base64，并移除填充字符（=）

@@ -234,6 +234,13 @@ def _recover_stale_jobs() -> None:
             )
 
 
+from app.utils.strm_path import (
+    safe_path_component,
+    safe_relative_path,
+    write_strm_atomically,
+)
+
+
 def _relative_remote_path(remote_path: str) -> Path:
     relative = Path(remote_path.lstrip("/"))
     if relative.is_absolute() or any(part == ".." for part in relative.parts):
@@ -248,12 +255,13 @@ def _local_target(
 ) -> tuple[Path, Path]:
     directory_relative = _relative_remote_path(directory)
     remote_file = _relative_remote_path(f"{directory.rstrip('/')}/{remote_relative}")
-    target_directory = (strm_root / remote_file.parent).resolve()
-    if target_directory != strm_root and strm_root not in target_directory.parents:
-        raise ValueError(f"同步目标越出 STRM 根目录: {target_directory}")
     if remote_file.parent.parts[: len(directory_relative.parts)] != directory_relative.parts:
         raise ValueError(f"远端文件不在同步目录中: {remote_relative}")
-    target = target_directory / f"{remote_file.stem}.strm"
+    safe_parent = safe_relative_path(remote_file.parent)
+    target_directory = (strm_root / safe_parent).resolve()
+    if target_directory != strm_root and strm_root not in target_directory.parents:
+        raise ValueError(f"同步目标越出 STRM 根目录: {target_directory}")
+    target = target_directory / safe_path_component(remote_file.stem, suffix=".strm")
     return target, remote_file
 
 
@@ -270,14 +278,7 @@ def _strm_content(
 
 
 def _write_atomically(path: Path, content: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-    try:
-        temporary.write_text(content, encoding="utf-8")
-        os.replace(temporary, path)
-    finally:
-        if temporary.exists():
-            temporary.unlink()
+    write_strm_atomically(path, content)
 
 
 def _notify_job(job: dict[str, Any]) -> bool:

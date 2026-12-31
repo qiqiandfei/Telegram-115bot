@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 
 
@@ -21,58 +22,63 @@ class Logger:
         self.logger.addHandler(ch)
         
         if not debug_model:
-            from app.init import CONFIG
-            # 日志文件输出
-            fs = logging.FileHandler(os.path.join(CONFIG, "115bot.log"), encoding="utf-8", mode='a')
+            import init
+            # 日志文件输出（单文件 10MB，最多保留 5 个归档，避免日志无限膨胀）
+            fs = RotatingFileHandler(
+                os.path.join(init.CONFIG, "115bot.log"),
+                maxBytes=10 * 1024 * 1024,
+                backupCount=5,
+                encoding="utf-8",
+            )
             fs.setLevel(level)
             fs.setFormatter(fmt)
             self.logger.addHandler(fs)
 
-    def debug(self, message):
+    def debug(self, message, *args, **kwargs):
         """
         调试消息
         :param message: 调试日志消息
         :return:
         """
-        self.logger.debug(message)
+        self.logger.debug(message, *args, **kwargs)
 
-    def info(self, message):
+    def info(self, message, *args, **kwargs):
         """
         日志消息
         :param message: 日志消息
         :return:
         """
-        self.logger.info(message)
+        self.logger.info(message, *args, **kwargs)
 
-    def warn(self, message):
+    def warn(self, message, *args, **kwargs):
         """
         告警消息
         :param message: 告警消息
         :return:
         """
-        self.logger.warning(message)
+        self.logger.warning(message, *args, **kwargs)
         
-    def warning(self, message):
+    def warning(self, message, *args, **kwargs):
         """
         告警消息
         :param message: 告警消息
         :return:
         """
-        self.logger.warning(message)
+        self.logger.warning(message, *args, **kwargs)
 
-    def error(self, message):
+    def error(self, message, *args, **kwargs):
         """
         错误消息
         :param message: 错误消息
         :return:
         """
-        self.logger.error(message)
+        self.logger.error(message, *args, **kwargs)
 
-    def cri(self, message):
+    def cri(self, message, *args, **kwargs):
         """
         关键消息
         :param message: 关键消息
         :return:
         """
-        self.logger.critical(message)
+        self.logger.critical(message, *args, **kwargs)
 

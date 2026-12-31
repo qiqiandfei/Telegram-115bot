@@ -2,8 +2,11 @@ import { useEffect, useMemo, useState } from 'react'
 import {
   CheckCircleOutlined,
   ClockCircleOutlined,
+  CloudOutlined,
   ExclamationCircleOutlined,
   FolderOutlined,
+  KeyOutlined,
+  ReloadOutlined,
 } from '@ant-design/icons'
 import {
   Alert,
@@ -11,6 +14,9 @@ import {
   Button,
   Col,
   Empty,
+  Input,
+  Modal,
+  Progress,
   Row,
   Select,
   Space,
@@ -19,6 +25,7 @@ import {
   Table,
   Tag,
   Typography,
+  message,
 } from 'antd'
 import type { TableProps } from 'antd'
 import ReactEChartsCore from 'echarts-for-react/lib/core'
@@ -26,8 +33,8 @@ import * as echarts from 'echarts/core'
 import { BarChart, LineChart } from 'echarts/charts'
 import { GridComponent, LegendComponent, TooltipComponent } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
-import { getDashboard } from '../api'
-import type { DashboardSummary, DirectorySummary } from '../api'
+import { get115Overview, getDashboard, getLogAlerts, update115Token } from '../api'
+import type { Cloud115Overview, DashboardSummary, DirectorySummary, LogAlertsResponse } from '../api'
 import { formatUtcDateTime } from '../utils/dateTime'
 
 echarts.use([BarChart, LineChart, GridComponent, LegendComponent, TooltipComponent, CanvasRenderer])
@@ -44,25 +51,69 @@ const statusMeta: Record<string, { color: string; label: string }> = {
 
 interface Props {
   onOpenManualTasks?: () => void
+  onOpenLogs?: (level?: string, keyword?: string) => void
 }
 
-export default function Dashboard({ onOpenManualTasks }: Props) {
+export default function Dashboard({ onOpenManualTasks, onOpenLogs }: Props) {
   const [days, setDays] = useState(30)
   const [bucket, setBucket] = useState<'day' | 'week' | 'month'>('day')
   const [directory, setDirectory] = useState('all')
   const [data, setData] = useState<DashboardSummary | null>(null)
+  const [alerts, setAlerts] = useState<LogAlertsResponse | null>(null)
+  const [cloud115, setCloud115] = useState<Cloud115Overview | null>(null)
+  const [refreshing115, setRefreshing115] = useState(false)
+  const [tokenModalOpen, setTokenModalOpen] = useState(false)
+  const [accessTokenInput, setAccessTokenInput] = useState('')
+  const [refreshTokenInput, setRefreshTokenInput] = useState('')
+  const [updatingToken, setUpdatingToken] = useState(false)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
 
   useEffect(() => {
-    getDashboard(days, bucket)
-      .then((summary) => {
+    Promise.all([
+      getDashboard(days, bucket),
+      getLogAlerts(24, 8).catch(() => null),
+      get115Overview(false).catch(() => null),
+    ])
+      .then(([summary, alertData, overview115]) => {
         setData(summary)
+        setAlerts(alertData)
+        setCloud115(overview115)
         setError('')
       })
       .catch((reason: Error) => setError(reason.message))
       .finally(() => setLoading(false))
   }, [days, bucket])
+
+  function handleRefresh115() {
+    setRefreshing115(true)
+    get115Overview(true)
+      .then((res) => setCloud115(res))
+      .catch(() => {})
+      .finally(() => setRefreshing115(false))
+  }
+
+  async function handleSubmit115Token() {
+    const access = accessTokenInput.trim()
+    const refresh = refreshTokenInput.trim()
+    if (!access || !refresh) {
+      message.warning('请填写完整的 access_token 和 refresh_token')
+      return
+    }
+    setUpdatingToken(true)
+    try {
+      const res = await update115Token(access, refresh, true)
+      message.success(res.message || '115 Token 已更新并生效')
+      setTokenModalOpen(false)
+      setAccessTokenInput('')
+      setRefreshTokenInput('')
+      handleRefresh115()
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '更新 Token 失败')
+    } finally {
+      setUpdatingToken(false)
+    }
+  }
 
   const directoryOptions = useMemo(
     () => [
@@ -294,6 +345,153 @@ export default function Dashboard({ onOpenManualTasks }: Props) {
         </Col>
       </Row>
 
+      {cloud115 && (
+        <Card
+          className="console-card"
+          size="small"
+          title={
+            <Space wrap size={8}>
+              <CloudOutlined />
+              <span>115 网盘状态</span>
+              {cloud115.user_name && <Tag color="blue">{cloud115.user_name}</Tag>}
+              {cloud115.vip_level && (
+                <Tag color="gold">
+                  {cloud115.vip_level}
+                  {cloud115.vip_expire ? ` · ${cloud115.vip_expire}` : ''}
+                </Tag>
+              )}
+            </Space>
+          }
+          extra={
+            <Space size={8}>
+              {cloud115.fetched_at && (
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  更新于 {cloud115.fetched_at.slice(11)}
+                </Text>
+              )}
+              <Button
+                type="link"
+                size="small"
+                icon={<KeyOutlined />}
+                onClick={() => setTokenModalOpen(true)}
+              >
+                更新 Token
+              </Button>
+              <Button
+                type="link"
+                size="small"
+                icon={<ReloadOutlined spin={refreshing115} />}
+                loading={refreshing115}
+                onClick={handleRefresh115}
+              >
+                刷新
+              </Button>
+            </Space>
+          }
+        >
+          {cloud115.available ? (
+            <Row gutter={[24, 12]} align="middle">
+              {cloud115.quota && (
+                <Col xs={24} md={cloud115.space ? 12 : 24}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
+                    <Text strong>本月离线配额</Text>
+                    <Space size={8}>
+                      <Text type="secondary">已用 {cloud115.quota.used}</Text>
+                      <Text
+                        strong
+                        style={{
+                          color:
+                            cloud115.quota.percent >= 85
+                              ? '#ef6b73'
+                              : cloud115.quota.percent >= 70
+                                ? '#e6b85c'
+                                : '#4fce8d',
+                        }}
+                      >
+                        剩余 {cloud115.quota.remaining} / {cloud115.quota.total}
+                      </Text>
+                    </Space>
+                  </div>
+                  <Progress
+                    percent={cloud115.quota.percent}
+                    size="small"
+                    status={cloud115.quota.percent >= 90 ? 'exception' : 'active'}
+                    strokeColor={
+                      cloud115.quota.percent >= 85
+                        ? '#ef6b73'
+                        : cloud115.quota.percent >= 70
+                          ? '#e6b85c'
+                          : '#5b8cff'
+                    }
+                  />
+                </Col>
+              )}
+              {cloud115.space && (
+                <Col xs={24} md={cloud115.quota ? 12 : 24}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
+                    <Text strong>网盘空间</Text>
+                    <Space size={8}>
+                      <Text type="secondary">
+                        已用 {cloud115.space.used_format} / {cloud115.space.total_format}
+                      </Text>
+                      <Text strong>剩余 {cloud115.space.remain_format}</Text>
+                    </Space>
+                  </div>
+                  <Progress
+                    percent={cloud115.space.percent}
+                    size="small"
+                    strokeColor={cloud115.space.percent >= 90 ? '#ef6b73' : '#4fce8d'}
+                  />
+                </Col>
+              )}
+            </Row>
+          ) : (
+            <Text type="secondary">{cloud115.error || '暂未获取到 115 账号与配额信息'}</Text>
+          )}
+        </Card>
+      )}
+
+      <Modal
+        title="更新 115 Token"
+        open={tokenModalOpen}
+        onCancel={() => {
+          if (!updatingToken) setTokenModalOpen(false)
+        }}
+        onOk={handleSubmit115Token}
+        okText="验证并生效"
+        cancelText="取消"
+        confirmLoading={updatingToken}
+        destroyOnClose
+      >
+        <Space direction="vertical" size={12} style={{ width: '100%' }}>
+          <Alert
+            type="info"
+            showIcon
+            message="提交后会先向 115 接口验活，验证通过才热更新并写入 115_tokens.json，无需重启容器。"
+          />
+          <div>
+            <Text strong>access_token</Text>
+            <Input.TextArea
+              rows={3}
+              style={{ marginTop: 6 }}
+              placeholder="粘贴新的 access_token"
+              value={accessTokenInput}
+              onChange={(e) => setAccessTokenInput(e.target.value)}
+            />
+          </div>
+          <div>
+            <Text strong>refresh_token</Text>
+            <Input.TextArea
+              rows={3}
+              style={{ marginTop: 6 }}
+              placeholder="粘贴新的 refresh_token"
+              value={refreshTokenInput}
+              onChange={(e) => setRefreshTokenInput(e.target.value)}
+            />
+          </div>
+        </Space>
+      </Modal>
+
       <Row gutter={[16, 16]}>
         <Col xs={24} xl={13}>
           <Card
@@ -383,6 +581,102 @@ export default function Dashboard({ onOpenManualTasks }: Props) {
           ]}
           scroll={{ x: 800 }}
         />
+      </Card>
+
+      <Card
+        className="console-card"
+        title={
+          <Space wrap>
+            <span>近 24 小时异常聚合</span>
+            {alerts && alerts.error_count > 0 && (
+              <Tag color="error">ERROR {alerts.error_count}</Tag>
+            )}
+            {alerts && alerts.warning_count > 0 && (
+              <Tag color="warning">WARN {alerts.warning_count}</Tag>
+            )}
+            {alerts && alerts.total_count === 0 && (
+              <Tag color="success">运行正常</Tag>
+            )}
+          </Space>
+        }
+        extra={
+          <Button
+            type="link"
+            size="small"
+            onClick={() => onOpenLogs?.('warn_error', '')}
+          >
+            查看全部告警日志 →
+          </Button>
+        }
+      >
+        {alerts && alerts.items.length > 0 ? (
+          <Table
+            className="data-table"
+            size="small"
+            rowKey={(record) => `${record.level}-${record.module}-${record.keyword}-${record.last_seen}`}
+            dataSource={alerts.items}
+            pagination={false}
+            scroll={{ x: 760 }}
+            columns={[
+              {
+                title: '级别',
+                dataIndex: 'level',
+                key: 'level',
+                width: 96,
+                render: (lvl: string) => (
+                  <Tag color={lvl === 'WARNING' ? 'warning' : 'error'}>{lvl}</Tag>
+                ),
+              },
+              {
+                title: '模块',
+                dataIndex: 'module',
+                key: 'module',
+                width: 96,
+                render: (mod: string) => <Tag>{mod}</Tag>,
+              },
+              {
+                title: '次数',
+                dataIndex: 'count',
+                key: 'count',
+                width: 76,
+                render: (count: number) => <Text strong>×{count}</Text>,
+              },
+              {
+                title: '异常摘要',
+                dataIndex: 'sample',
+                key: 'sample',
+                ellipsis: true,
+              },
+              {
+                title: '最近发生',
+                dataIndex: 'last_seen',
+                key: 'last_seen',
+                width: 168,
+              },
+              {
+                title: '定位',
+                key: 'action',
+                width: 90,
+                render: (_, record) => (
+                  <Button
+                    type="link"
+                    size="small"
+                    onClick={() =>
+                      onOpenLogs?.(
+                        record.level === 'WARNING' ? 'warning' : 'error',
+                        record.keyword,
+                      )
+                    }
+                  >
+                    查日志 →
+                  </Button>
+                ),
+              },
+            ]}
+          />
+        ) : (
+          <Text type="secondary">近 24 小时未发现 ERROR / WARNING 日志异常。</Text>
+        )}
       </Card>
     </div>
   )

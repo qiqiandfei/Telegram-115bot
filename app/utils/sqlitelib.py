@@ -21,15 +21,24 @@ class SqlLiteLib:
     def connect(self, db_file:str):
         self.conn = sqlite3.connect(db_file, timeout=30)
         self.conn.execute("PRAGMA busy_timeout = 30000")
+        if db_file != ":memory:":
+            try:
+                self.conn.execute("PRAGMA journal_mode = WAL")
+                self.conn.execute("PRAGMA synchronous = NORMAL")
+            except sqlite3.Error as e:
+                if self.logger:
+                    self.logger.warn(f"设置 SQLite WAL 模式失败（已降级默认模式）: {e}")
         self.cursor = self.conn.cursor()
 
-    def execute_sql(self, sql: str, params: tuple = ()):
+    def execute_sql(self, sql: str, params: tuple = ()) -> bool:
         try:
             self.cursor.execute(sql, params)
             self.conn.commit()
+            return True
         except Exception as e:
             self.conn.rollback()
             self.logger.error(f"执行查询时发生错误: {e}, sql: {sql}")
+            return False
 
     def query(self, sql: str, params: tuple = ()):
         self.cursor.execute(sql, params)

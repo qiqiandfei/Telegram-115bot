@@ -30,4 +30,4 @@ echo "Build completed successfully!"
 
 # 显示镜像大小
 echo "Image sizes:"
-docker images | grep 115bot
+docker images | grep 115-bot

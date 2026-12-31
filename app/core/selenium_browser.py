@@ -147,7 +147,7 @@ class SeleniumBrowser:
                             });
                         """
                     })
-                except:
+                except Exception:
                     pass
 
                 self.driver.set_page_load_timeout(init.bot_config.get("selenium_timeout", 60))
@@ -166,7 +166,7 @@ class SeleniumBrowser:
                 try:
                     if self.sb_context:
                         self.sb_context.__exit__(None, None, None)
-                except:
+                except Exception:
                     pass
                 self.sb_context = None
                 self.driver = None
@@ -219,14 +219,15 @@ class SeleniumBrowser:
                 _close_sync
             )
             
-            # 关闭线程池
-            self.executor.shutdown(wait=True)
-            
             init.logger.info("浏览器清理完成")
         except Exception as e:
             init.logger.error(f"关闭浏览器时发生错误: {e}")
         finally:
-            # 确保引用被重置，防止重入
+            # 确保线程池与引用均被清理，防止异常路径线程泄漏或重入
+            try:
+                self.executor.shutdown(wait=False)
+            except Exception:
+                pass
             self.driver = None
             self.sb_context = None
 
@@ -276,7 +277,8 @@ class SeleniumBrowser:
         if not self.driver: return
         try:
             WebDriverWait(self.driver, timeout).until(EC.presence_of_element_located((by, selector)))
-        except: pass
+        except Exception:
+            pass
 
     async def pass_cloudflare_check(self):
         await asyncio.get_running_loop().run_in_executor(self.executor, self._pass_cloudflare_check_sync)

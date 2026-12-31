@@ -48,7 +48,7 @@ def try_to_offline2115_again():
         init.logger.info("重试列表为空，暂时没有需要重试的任务！")
         return
     
-    from app.core.offline_task_retry import create_offline_url
+    from app.core.offline_task_retry import create_offline_url, _wait_for_offline_tasks
     create_offline_url_list = create_offline_url(failed_tasks)
     for offline_tasks in create_offline_url_list:
         if not offline_tasks:
@@ -60,10 +60,15 @@ def try_to_offline2115_again():
             init.logger.error(f"重试任务 {offline_tasks} 添加离线失败")
         time.sleep(2)  
 
-    time.sleep(300)  # 等待5秒，确保任务状态更新
+    retry_magnets = [t.get('magnet') for t in failed_tasks if t.get('magnet')]
+    polled_offline_tasks = _wait_for_offline_tasks(retry_magnets) if retry_magnets else None
     
     success_list= []
-    offline_task_status = init.openapi_115.get_offline_tasks()
+    offline_task_status = (
+        polled_offline_tasks
+        if polled_offline_tasks is not None
+        else init.openapi_115.get_offline_tasks()
+    )
     for failed_task in failed_tasks:
         task_id = failed_task['id']
         link = failed_task['magnet']

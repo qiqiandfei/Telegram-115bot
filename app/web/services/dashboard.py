@@ -12,6 +12,32 @@ from app.web.security import redact_text
 _PROCESS_STARTED_AT = datetime.now().isoformat(timespec="seconds")
 _OFFLINE_RETRY_HOURS = (9, 18)
 _DISPLAY_TIMEZONE = ZoneInfo("Asia/Shanghai")
+_115_OVERVIEW_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
+_115_OVERVIEW_TTL_SECONDS = 60.0
+
+
+def invalidate_115_overview_cache() -> None:
+    _115_OVERVIEW_CACHE["ts"] = 0.0
+    _115_OVERVIEW_CACHE["data"] = None
+
+
+def update_115_token(access_token: str, refresh_token: str, verify: bool = True) -> dict[str, Any]:
+    client = init.openapi_115
+    if client is None:
+        return {
+            "ok": False,
+            "verified": False,
+            "user_name": "",
+            "message": "115 客户端尚未初始化",
+        }
+    result = client.update_tokens_manually(
+        access_token=access_token,
+        refresh_token=refresh_token,
+        verify=verify,
+    )
+    if result.get("ok"):
+        invalidate_115_overview_cache()
+    return result
 
 
 def _next_offline_retry_at(now: datetime | None = None) -> str:
@@ -773,7 +799,102 @@ def get_health() -> dict[str, Any]:
     }
 
 
-def get_logs(level: str = "all", limit: int = 300) -> dict[str, Any]:
+_LOG_LINE_RE = re.compile(
+    r"^\[(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})\]\s+\[(DEBUG|INFO|WARN|WARNING|ERROR|CRITICAL)\]\s*(.*)$",
+    re.IGNORECASE,
+)
+
+_LOG_MODULE_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "sehua": ("涩花", "sehua", "花堂"),
+    "strm": ("strm", "软链"),
+    "offline": ("离线", "offline", "收尾", "清理", "配额", "retry", "冷却"),
+    "115": ("115", "access_token", "open_115", "文件或目录", "目录["),
+    "web": ("web", "uvicorn", "控制台", "fastapi", "/api/"),
+}
+
+
+def _match_log_level(line: str, level: str) -> bool:
+    if level == "all":
+        return True
+    upper = line.upper()
+    if level == "warn_error":
+        return any(tag in upper for tag in ("[WARNING]", "[WARN]", "[ERROR]", "[CRITICAL]"))
+    if level == "warning":
+        return "[WARNING]" in upper or "[WARN]" in upper or "WARNING" in upper
+    return f"[{level.upper()}]" in upper or level.upper() in upper
+
+
+def _match_log_module(line: str, module: str) -> bool:
+    if not module or module == "all":
+        return True
+    keywords = _LOG_MODULE_KEYWORDS.get(module)
+    if not keywords:
+        return True
+    lower = line.lower()
+    return any(keyword in lower for keyword in keywords)
+
+
+def _classify_alert_module(message: str) -> str:
+    lower = message.lower()
+    if "strm" in lower or "软链" in lower:
+        return "STRM"
+    if "涩花" in lower or "sehua" in lower:
+        return "涩花"
+    if "离线" in lower or "offline" in lower or "配额" in lower or "清理" in lower:
+        return "离线任务"
+    if "access_token" in lower or "115" in lower or "open_115" in lower:
+        return "115 API"
+    if "httpx" in lower or "telegram" in lower or "getupdates" in lower or "bad gateway" in lower:
+        return "网络/TG"
+    return "系统"
+
+
+_IGNORED_ALERT_PATTERNS = (
+    "Bad Gateway",
+    "httpx.ConnectError",
+    "httpx.RemoteProtocolError",
+    "httpx.ReadTimeout",
+    "httpx.ConnectTimeout",
+    "terminated by other getUpdates",
+    "access_token 无效",
+    "40140125",
+)
+
+
+def _is_ignored_alert(message: str) -> bool:
+    return any(pattern in message for pattern in _IGNORED_ALERT_PATTERNS)
+
+
+def _normalize_alert_fingerprint(message: str) -> tuple[str, str]:
+    """Return (fingerprint, search_keyword) for grouping repeated log errors."""
+    text = message.strip()
+    if "File name too long" in text:
+        return "STRM File name too long", "File name too long"
+    if "access_token 无效" in text or "40140125" in text:
+        return "115 access_token 无效", "access_token 无效"
+    if "RemoteProtocolError" in text:
+        return "Telegram httpx.RemoteProtocolError", "RemoteProtocolError"
+    if "ConnectError" in text:
+        return "网络 httpx.ConnectError", "ConnectError"
+    if "Conflict: terminated by other getUpdates" in text:
+        return "Telegram getUpdates 冲突", "terminated by other getUpdates"
+    if "Bad Gateway" in text:
+        return "Telegram Bad Gateway", "Bad Gateway"
+
+    normalized = re.sub(r"[0-9a-f]{16,}", "<hex>", text, flags=re.IGNORECASE)
+    normalized = re.sub(r"\b\d{4,}\b", "<id>", normalized)
+    normalized = re.sub(r"\[[^\]]{1,120}\]", "[...]", normalized)
+    fingerprint = normalized[:120]
+    keyword = re.sub(r"\s+", " ", text).split(":")[0][:40].strip() or text[:30]
+    return fingerprint, keyword
+
+
+def get_logs(
+    level: str = "all",
+    limit: int = 300,
+    keyword: str = "",
+    module: str = "all",
+) -> dict[str, Any]:
     log_path = Path(init.CONFIG) / "115bot.log"
     if not log_path.is_file():
         return {
@@ -781,6 +902,7 @@ def get_logs(level: str = "all", limit: int = 300) -> dict[str, Any]:
             "path": str(log_path),
             "modified_at": None,
             "size": 0,
+            "total_matched": 0,
         }
 
     with log_path.open("rb") as file:
@@ -791,8 +913,13 @@ def get_logs(level: str = "all", limit: int = 300) -> dict[str, Any]:
 
     lines = [redact_text(line) for line in raw.splitlines() if line.strip()]
     if level != "all":
-        marker = level.upper()
-        lines = [line for line in lines if marker in line.upper()]
+        lines = [line for line in lines if _match_log_level(line, level)]
+    if module and module != "all":
+        lines = [line for line in lines if _match_log_module(line, module)]
+    keyword_clean = keyword.strip().lower()
+    if keyword_clean:
+        lines = [line for line in lines if keyword_clean in line.lower()]
+    total_matched = len(lines)
     stat = log_path.stat()
     return {
         "lines": lines[-limit:],
@@ -801,4 +928,182 @@ def get_logs(level: str = "all", limit: int = 300) -> dict[str, Any]:
             timespec="seconds"
         ),
         "size": stat.st_size,
+        "total_matched": total_matched,
     }
+
+
+def get_log_alerts(hours: int = 24, limit: int = 12) -> dict[str, Any]:
+    log_path = Path(init.CONFIG) / "115bot.log"
+    if not log_path.is_file():
+        return {
+            "hours": hours,
+            "error_count": 0,
+            "warning_count": 0,
+            "total_count": 0,
+            "items": [],
+        }
+
+    with log_path.open("rb") as file:
+        file.seek(0, 2)
+        size = file.tell()
+        file.seek(max(0, size - 4 * 1024 * 1024))
+        raw = file.read().decode("utf-8", errors="replace")
+
+    now_local = datetime.now(_DISPLAY_TIMEZONE).replace(tzinfo=None)
+    cutoff = now_local - timedelta(hours=max(1, hours))
+
+    groups: dict[tuple[str, str], dict[str, Any]] = {}
+    error_count = 0
+    warning_count = 0
+
+    for raw_line in raw.splitlines():
+        match = _LOG_LINE_RE.match(raw_line.strip())
+        if not match:
+            continue
+        ts_str, raw_level, msg = match.groups()
+        level_norm = "WARNING" if raw_level.upper() in ("WARN", "WARNING") else raw_level.upper()
+        if level_norm not in ("WARNING", "ERROR", "CRITICAL"):
+            continue
+        try:
+            ts = datetime.strptime(ts_str, "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            continue
+        if ts < cutoff:
+            continue
+
+        redacted_msg = redact_text(msg)
+        if _is_ignored_alert(redacted_msg):
+            continue
+        if level_norm in ("ERROR", "CRITICAL"):
+            error_count += 1
+        else:
+            warning_count += 1
+
+        fingerprint, keyword = _normalize_alert_fingerprint(redacted_msg)
+        group_key = (level_norm, fingerprint)
+        entry = groups.get(group_key)
+        if entry is None:
+            groups[group_key] = {
+                "level": level_norm,
+                "module": _classify_alert_module(redacted_msg),
+                "count": 1,
+                "last_seen": ts_str,
+                "sample": redacted_msg[:260],
+                "keyword": keyword,
+            }
+        else:
+            entry["count"] += 1
+            if ts_str >= entry["last_seen"]:
+                entry["last_seen"] = ts_str
+                entry["sample"] = redacted_msg[:260]
+
+    items = sorted(
+        groups.values(),
+        key=lambda item: item["last_seen"],
+        reverse=True,
+    )[:limit]
+
+    return {
+        "hours": hours,
+        "error_count": error_count,
+        "warning_count": warning_count,
+        "total_count": error_count + warning_count,
+        "items": items,
+    }
+
+
+def get_115_overview(force_refresh: bool = False) -> dict[str, Any]:
+    """Fetch 115 offline quota, space usage, and account VIP info with a 60s cache."""
+    import time
+
+    now_ts = time.time()
+    cached = _115_OVERVIEW_CACHE.get("data")
+    if (
+        not force_refresh
+        and cached is not None
+        and (now_ts - float(_115_OVERVIEW_CACHE.get("ts") or 0.0)) < _115_OVERVIEW_TTL_SECONDS
+    ):
+        return cached
+
+    client = init.openapi_115
+    if client is None:
+        return {
+            "available": False,
+            "user_name": "",
+            "vip_level": "",
+            "vip_expire": "",
+            "quota": None,
+            "space": None,
+            "fetched_at": datetime.now(_DISPLAY_TIMEZONE).strftime("%Y-%m-%d %H:%M:%S"),
+            "error": "115 客户端尚未初始化",
+        }
+
+    quota_data = None
+    space_data = None
+    user_name = ""
+    vip_level = ""
+    vip_expire = ""
+    err_msg = None
+
+    try:
+        q = client.get_quota_info()
+        if isinstance(q, dict) and "count" in q:
+            total = int(q.get("count") or 0)
+            used = int(q.get("used") or 0)
+            remaining = max(0, int(q.get("surplus") if q.get("surplus") is not None else total - used))
+            percent = round((used / total) * 100, 1) if total > 0 else 0.0
+            quota_data = {
+                "used": used,
+                "total": total,
+                "remaining": remaining,
+                "percent": percent,
+            }
+    except Exception as err:
+        err_msg = f"获取离线配额失败: {err}"
+
+    try:
+        u = client.get_user_info()
+        if isinstance(u, dict) and "user_name" in u:
+            user_name = str(u.get("user_name") or "")
+            vip_info = u.get("vip_info") or {}
+            vip_level = str(vip_info.get("level_name") or "")
+            expire_ts = int(vip_info.get("expire") or 0)
+            if expire_ts > 0:
+                if "长期" in vip_level:
+                    vip_expire = "长期有效"
+                else:
+                    vip_expire = datetime.fromtimestamp(
+                        expire_ts, tz=_DISPLAY_TIMEZONE
+                    ).strftime("%Y-%m-%d")
+            rt_space = u.get("rt_space_info") or {}
+            all_total = rt_space.get("all_total") or {}
+            all_use = rt_space.get("all_use") or {}
+            all_remain = rt_space.get("all_remain") or {}
+            total_bytes = float(all_total.get("size") or 0)
+            used_bytes = float(all_use.get("size") or 0)
+            space_pct = round((used_bytes / total_bytes) * 100, 1) if total_bytes > 0 else 0.0
+            if all_total.get("size_format"):
+                space_data = {
+                    "used_format": str(all_use.get("size_format") or "0 B"),
+                    "total_format": str(all_total.get("size_format") or "0 B"),
+                    "remain_format": str(all_remain.get("size_format") or "0 B"),
+                    "percent": space_pct,
+                }
+    except Exception as err:
+        if not err_msg:
+            err_msg = f"获取账号信息失败: {err}"
+
+    result = {
+        "available": bool(quota_data or space_data),
+        "user_name": user_name,
+        "vip_level": vip_level,
+        "vip_expire": vip_expire,
+        "quota": quota_data,
+        "space": space_data,
+        "fetched_at": datetime.now(_DISPLAY_TIMEZONE).strftime("%Y-%m-%d %H:%M:%S"),
+        "error": err_msg if not (quota_data or space_data) else None,
+    }
+    if result["available"]:
+        _115_OVERVIEW_CACHE["ts"] = now_ts
+        _115_OVERVIEW_CACHE["data"] = result
+    return result

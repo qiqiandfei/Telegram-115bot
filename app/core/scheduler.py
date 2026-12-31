@@ -3,7 +3,6 @@ from apscheduler.schedulers.blocking import BlockingScheduler
 from apscheduler.triggers.cron import CronTrigger
 import init
 import threading
-from app.core.subscribe_movie import schedule_movie
 from apscheduler.triggers.interval import IntervalTrigger
 from app.core.av_daily_update import av_daily_update
 from app.handlers.offline_task_handler import try_to_offline2115_again
@@ -55,7 +54,6 @@ def init_tasks():
     global tasks
 
     tasks = [
-        {"id": "subscribe_movie_task", "func": schedule_movie, "interval": 4 * 60 * 60, "task_type": "interval"},
         {"id": "av_daily_update_task", "func": av_daily_update, "cron": get_sync_cron("jav"), "task_type": "cron"},
         {"id": "offline_task_retry_task", "func": offline_task_retry, "cron": "0 9,18 * * *", "task_type": "cron"},
         {"id": "retry_failed_downloads", "func": try_to_offline2115_again, "interval": 12 * 60 * 60, "task_type": "interval"},

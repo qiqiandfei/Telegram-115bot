@@ -295,7 +295,7 @@ async def process_single_item(sub_category, item, user_input):
                 try:
                     # 处理 ISO 格式日期 2025-12-17T16:00:00.000Z
                     publish_date = date_published.split('T')[0]
-                except:
+                except Exception:
                     pass
             
             # 5. 提取演员

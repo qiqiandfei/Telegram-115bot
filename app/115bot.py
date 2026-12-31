@@ -93,9 +93,25 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
 async def reload(update: Update, context: ContextTypes.DEFAULT_TYPE):
     init.load_yaml_config()
-    init.logger.info("Reload configuration success:")
-    init.logger.info(json.dumps(init.bot_config))
-    await context.bot.send_message(chat_id=update.effective_chat.id, text="🔁重载配置完成！", parse_mode="html")
+    init.logger.info("Reload configuration success (sensitive fields redacted).")
+    reply_text = "🔁重载配置完成！"
+    if init.openapi_115 is not None:
+        try:
+            token_result = init.openapi_115.sync_token_from_config(verify=True)
+            if token_result.get("updated"):
+                if token_result.get("verified"):
+                    reply_text += f"\n✅ {token_result['message']}"
+                else:
+                    reply_text += f"\n⚠️ {token_result['message']}"
+                try:
+                    from app.web.services.dashboard import invalidate_115_overview_cache
+                    invalidate_115_overview_cache()
+                except Exception:
+                    pass
+        except Exception as e:
+            init.logger.warn(f"重载时同步 115 Token 失败: {e}")
+            reply_text += f"\n⚠️ 同步 115 Token 时出错: {e}"
+    await context.bot.send_message(chat_id=update.effective_chat.id, text=reply_text, parse_mode="html")
 
 def start_async_loop():
     """启动异步事件循环的线程"""
@@ -175,10 +191,29 @@ async def post_init(application):
 
 
 async def on_error(update, context: ContextTypes.DEFAULT_TYPE):
-    """全局错误处理器，避免异常仅被静默记录而无法感知问题"""
+    """全局错误处理器：忽略 Telegram 轮询/网络瞬时抖动，仅记录真正的业务与代码异常"""
     import traceback
-    error_details = "".join(traceback.format_exception(None, context.error, context.error.__traceback__))
-    init.logger.error(f"处理更新时发生异常: {context.error}\n{error_details}")
+    import httpx
+    from telegram.error import Conflict, NetworkError, TimedOut
+
+    err = context.error
+    if isinstance(err, (NetworkError, TimedOut, Conflict, httpx.HTTPError)):
+        return
+    err_text = str(err or "")
+    if any(
+        marker in err_text
+        for marker in (
+            "Bad Gateway",
+            "RemoteProtocolError",
+            "ConnectError",
+            "ReadTimeout",
+            "ConnectTimeout",
+            "terminated by other getUpdates",
+        )
+    ):
+        return
+    error_details = "".join(traceback.format_exception(None, err, err.__traceback__))
+    init.logger.error(f"处理更新时发生异常: {err}\n{error_details}")
 
 
 async def log_raw_update(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -226,8 +261,7 @@ if __name__ == '__main__':
         if wait_count >= max_wait:
             init.logger.error("消息队列线程未准备就绪，程序将退出。")
             exit(1)
-    init.logger.info("Starting bot with configuration:")
-    init.logger.info(json.dumps(init.bot_config))
+    init.logger.info("Starting bot with loaded configuration (sensitive fields redacted).")
     # 调整telegram日志级别
     update_logger_level()
     token = init.bot_config['bot_token']

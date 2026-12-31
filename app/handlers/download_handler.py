@@ -380,12 +380,18 @@ def create_strm_file(new_name, file_list):
         raise RuntimeError(f"STRM 已启用，但目录中没有找到视频: {new_name}")
     init.logger.debug(f"Original new_name: {new_name}")
 
+    from app.utils.strm_path import (
+        safe_path_component,
+        safe_relative_path,
+        write_strm_atomically,
+    )
+
     cd2_mount_root = Path(init.bot_config.get('mount_root', '/CloudNAS/115'))
     strm_root = Path(init.bot_config.get('strm_root', '/media/115'))
 
     relative_path = Path(new_name).relative_to(Path(new_name).anchor)
     cd2_mount_path = cd2_mount_root.joinpath(relative_path)
-    strm_path = strm_root.joinpath(relative_path)
+    strm_path = strm_root.joinpath(safe_relative_path(relative_path))
 
     init.logger.debug(f"cd2_mount_root: {cd2_mount_root}")
     init.logger.debug(f"strm_root: {strm_root}")
@@ -395,7 +401,7 @@ def create_strm_file(new_name, file_list):
     strm_path.mkdir(parents=True, exist_ok=True)
     written = 0
     for file in file_list:
-        target_file = strm_path / (Path(file).stem + ".strm")
+        target_file = strm_path / safe_path_component(Path(file).stem, suffix=".strm")
         if strm_mode == "strm_local":
             mkv_file = cd2_mount_path / file
         else:
@@ -403,20 +409,11 @@ def create_strm_file(new_name, file_list):
                 init.bot_config.get('openlist_root', '/115')
             ) / relative_path / Path(file)
 
-        temporary_file = target_file.with_name(
-            f".{target_file.name}.{uuid.uuid4().hex}.tmp"
+        write_strm_atomically(target_file, str(mkv_file))
+        written += 1
+        init.logger.info(
+            f"strm文件创建成功，{target_file} -> {mkv_file}"
         )
-        try:
-            temporary_file.write_text(str(mkv_file), encoding="utf-8")
-            os.replace(temporary_file, target_file)
-            written += 1
-            init.logger.info(
-                f"strm文件创建成功，{target_file} -> {mkv_file}"
-            )
-        except Exception:
-            if temporary_file.exists():
-                temporary_file.unlink()
-            raise
 
     return written
 
@@ -844,6 +841,38 @@ def _organize_series_task(task_data, task_id):
             plan.season,
             task_data.get("resource_name", ""),
         )
+        try:
+            from app.utils.cover_capture import fetch_tmdb_rich_metadata
+            from app.web.services.media_vault import record_media_vault_entry
+
+            if task_data.get("link"):
+                meta = fetch_tmdb_rich_metadata(
+                    "series",
+                    series_info.get("series_name") or plan.series_name,
+                    tmdb_id=series_info.get("tmdb_id"),
+                )
+                record_media_vault_entry(
+                    media_type="series",
+                    title=meta["title"] or series_info.get("series_name") or plan.series_name,
+                    original_title=meta["original_title"],
+                    tmdb_id=meta["tmdb_id"] or series_info.get("tmdb_id"),
+                    year=meta["year"],
+                    release_date=meta["release_date"],
+                    country=meta["country"],
+                    actors=meta["actors"],
+                    genres=meta["genres"],
+                    poster_url=series_info.get("post_url") or meta["post_url"],
+                    rating=meta["rating"],
+                    overview=series_info.get("brief") or meta["overview"],
+                    download_url=task_data["link"],
+                    save_path=result["season_path"],
+                    season=plan.season,
+                    episode_label=f"共 {len(result['created'])} 集" if result.get("created") else "",
+                    file_name=task_data.get("resource_name") or "",
+                    source="manual",
+                )
+        except Exception as vault_err:
+            init.logger.warn(f"记录剧集到光影典藏失败: {vault_err}")
         message = _series_success_message(plan, result, series_info)
         add_task_to_queue(
             task_data["user_id"],
@@ -978,6 +1007,37 @@ async def handle_manual_rename(update: Update, context: ContextTypes.DEFAULT_TYP
         # 根据分类获取封面
         movie_info = get_movie_cover_by_api(new_resource_name)
         cover_url = movie_info["post_url"]
+        try:
+            from app.utils.cover_capture import fetch_tmdb_rich_metadata
+            from app.web.services.media_vault import record_media_vault_entry
+
+            if download_url:
+                meta = fetch_tmdb_rich_metadata(
+                    "movie",
+                    movie_info.get("movie_name") or new_resource_name,
+                    year=movie_info.get("year"),
+                    tmdb_id=movie_info.get("tmdb_id"),
+                )
+                record_media_vault_entry(
+                    media_type="movie",
+                    title=meta["title"] or movie_info.get("movie_name") or new_resource_name,
+                    original_title=meta["original_title"] or movie_info.get("original_title") or "",
+                    tmdb_id=meta["tmdb_id"] or movie_info.get("tmdb_id"),
+                    year=meta["year"] or str(movie_info.get("year") or ""),
+                    release_date=meta["release_date"] or str(movie_info.get("release_date") or ""),
+                    country=meta["country"],
+                    actors=meta["actors"],
+                    genres=meta["genres"],
+                    poster_url=cover_url or meta["post_url"],
+                    rating=meta["rating"] or movie_info.get("rating") or 0,
+                    overview=meta["overview"] or movie_info.get("brief") or "",
+                    download_url=download_url,
+                    save_path=new_final_path,
+                    file_name=new_resource_name,
+                    source="manual",
+                )
+        except Exception as vault_err:
+            init.logger.warn(f"记录电影到光影典藏失败: {vault_err}")
         
         # 通知Emby扫库
         message = get_movie_notice(movie_info, new_final_path, new_resource_name)

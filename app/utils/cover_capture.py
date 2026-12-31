@@ -39,6 +39,178 @@ def _tmdb_auth(api_key: str, params: dict, headers: dict) -> None:
         params["api_key"] = api_key
 
 
+_COUNTRY_ZH = {
+    "CN": "中国大陆",
+    "HK": "中国香港",
+    "TW": "中国台湾",
+    "US": "美国",
+    "GB": "英国",
+    "JP": "日本",
+    "KR": "韩国",
+    "IN": "印度",
+    "FR": "法国",
+    "DE": "德国",
+    "CA": "加拿大",
+    "AU": "澳大利亚",
+    "ES": "西班牙",
+    "IT": "意大利",
+    "RU": "俄罗斯",
+    "TH": "泰国",
+    "SE": "瑞典",
+    "NO": "挪威",
+    "DK": "丹麦",
+    "NZ": "新西兰",
+    "MX": "墨西哥",
+    "BR": "巴西",
+    "SG": "新加坡",
+}
+
+
+def _format_countries(details: dict) -> str:
+    codes = details.get("origin_country") or []
+    names: list[str] = []
+    if isinstance(codes, list) and codes:
+        for code in codes:
+            c = str(code).upper()
+            label = _COUNTRY_ZH.get(c, c)
+            if label and label not in names:
+                names.append(label)
+    if not names:
+        for item in details.get("production_countries") or []:
+            if not isinstance(item, dict):
+                continue
+            code = str(item.get("iso_3166_1") or "").upper()
+            label = _COUNTRY_ZH.get(code) or str(item.get("name") or "").strip()
+            if label and label not in names:
+                names.append(label)
+    return " / ".join(names[:3])
+
+
+def _format_actors(details: dict, limit: int = 5) -> str:
+    cast = ((details.get("credits") or {}).get("cast")) or []
+    names = [
+        str(person.get("name") or "").strip()
+        for person in cast[:limit]
+        if isinstance(person, dict) and str(person.get("name") or "").strip()
+    ]
+    return " / ".join(names)
+
+
+def _format_genres(details: dict) -> str:
+    genres = details.get("genres") or []
+    names = [
+        str(g.get("name") or "").strip()
+        for g in genres
+        if isinstance(g, dict) and str(g.get("name") or "").strip()
+    ]
+    return " / ".join(names[:4])
+
+
+def fetch_tmdb_rich_metadata(
+    media_type: str,
+    query: str,
+    year: int | str | None = None,
+    tmdb_id: int | None = None,
+) -> dict:
+    """Fetch rich TMDB metadata including actors, country, genres, rating, release_date, overview, and poster."""
+    norm_type = "tv" if str(media_type).lower() in ("series", "tv") else "movie"
+    result = {
+        "tmdb_id": tmdb_id,
+        "title": query,
+        "original_title": "",
+        "year": str(year or "").strip(),
+        "release_date": "",
+        "rating": 0.0,
+        "country": "",
+        "actors": "",
+        "genres": "",
+        "overview": "",
+        "post_url": "",
+    }
+    api_key = str(init.bot_config.get("tmdb_api_key", "")).strip()
+    if not api_key or api_key.lower() == "your_tmdb_api_key":
+        return result
+
+    headers = {"accept": "application/json", "user-agent": init.USER_AGENT}
+    try:
+        resolved_id = int(tmdb_id) if tmdb_id and int(tmdb_id) > 0 else None
+        if not resolved_id:
+            params: dict = {
+                "query": query,
+                "language": "zh-CN",
+                "include_adult": "false",
+                "page": 1,
+            }
+            if year and str(year).isdigit():
+                params["first_air_date_year" if norm_type == "tv" else "year"] = int(year)
+            _tmdb_auth(api_key, params, headers)
+            resp = requests.get(
+                f"https://api.themoviedb.org/3/search/{norm_type}",
+                headers=headers,
+                params=params,
+                timeout=15,
+            )
+            if resp.status_code != 200:
+                return result
+            items = resp.json().get("results") or []
+            if not items:
+                return result
+            with_poster = [r for r in items if r.get("poster_path")]
+            candidates = with_poster or items
+            title_key = "name" if norm_type == "tv" else "title"
+            orig_key = "original_name" if norm_type == "tv" else "original_title"
+            matched = next(
+                (r for r in candidates if query in (r.get(title_key), r.get(orig_key))),
+                candidates[0],
+            )
+            resolved_id = int(matched["id"])
+
+        detail_params: dict = {
+            "language": "zh-CN",
+            "append_to_response": "credits",
+        }
+        detail_headers = {"accept": "application/json", "user-agent": init.USER_AGENT}
+        _tmdb_auth(api_key, detail_params, detail_headers)
+        detail_resp = requests.get(
+            f"https://api.themoviedb.org/3/{norm_type}/{resolved_id}",
+            headers=detail_headers,
+            params=detail_params,
+            timeout=15,
+        )
+        if detail_resp.status_code != 200:
+            return result
+        details = detail_resp.json() or {}
+        date_str = str(
+            details.get("first_air_date" if norm_type == "tv" else "release_date") or ""
+        )
+        result["tmdb_id"] = resolved_id
+        result["title"] = (
+            details.get("name" if norm_type == "tv" else "title")
+            or details.get("original_name" if norm_type == "tv" else "original_title")
+            or query
+        )
+        result["original_title"] = str(
+            details.get("original_name" if norm_type == "tv" else "original_title") or ""
+        )
+        result["release_date"] = date_str
+        if len(date_str) >= 4 and date_str[:4].isdigit():
+            result["year"] = date_str[:4]
+        try:
+            result["rating"] = round(float(details.get("vote_average") or 0), 1)
+        except (TypeError, ValueError):
+            result["rating"] = 0.0
+        result["country"] = _format_countries(details)
+        result["actors"] = _format_actors(details)
+        result["genres"] = _format_genres(details)
+        result["overview"] = str(details.get("overview") or "").strip()
+        if details.get("poster_path"):
+            result["post_url"] = f"https://image.tmdb.org/t/p/w500{details['poster_path']}"
+        return result
+    except Exception as error:
+        _log("warning", f"TMDB 详情元数据获取失败[{query}]: {error}")
+        return result
+
+
 def get_movie_cover_by_api(query: str, year: int | None = None) -> MovieInfo:
     """
     通过TMDB API获取电影名称、上映年份、简介和封面URL
@@ -85,6 +257,14 @@ def get_movie_cover_by_api(query: str, year: int | None = None) -> MovieInfo:
             movie_info["year"] = int(release_date[:4])
         movie_info["movie_name"] = matched.get("title") or matched.get("original_title") or query
         movie_info["brief"] = matched.get("overview") or ""
+        if matched.get("id"):
+            movie_info["tmdb_id"] = int(matched["id"])
+        if matched.get("original_title"):
+            movie_info["original_title"] = matched["original_title"]
+        if matched.get("vote_average"):
+            movie_info["rating"] = round(float(matched["vote_average"]), 1)
+        if release_date:
+            movie_info["release_date"] = release_date
         if matched.get("poster_path"):
             movie_info["post_url"] = f"https://image.tmdb.org/t/p/w500{matched['poster_path']}"
         return movie_info

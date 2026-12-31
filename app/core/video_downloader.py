@@ -244,7 +244,7 @@ class VideoDownloadManager:
         try:
             with open(file_path, "rb") as f:
                 header = f.read(260)
-        except:
+        except Exception:
             return "mp4"
             
         if len(header) < 4: return "mp4"

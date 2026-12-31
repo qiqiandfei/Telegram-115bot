@@ -1252,6 +1252,14 @@ class WebConsoleServiceTest(unittest.TestCase):
         )
         self.assertEqual(strategy_field["value"][0]["section_name"], "高清中文字幕")
         self.assertTrue(strategy_field["columns"][0]["options"])
+        self.assertIn(
+            "require_heat",
+            {column["key"] for column in strategy_field["columns"]},
+        )
+        self.assertIn(
+            "require_reward",
+            {column["key"] for column in strategy_field["columns"]},
+        )
 
         preview = preview_config_changes(
             {
@@ -1260,6 +1268,8 @@ class WebConsoleServiceTest(unittest.TestCase):
                         "section_name": "高清中文字幕",
                         "strategy_name": "无码破解",
                         "pattern": "无码破解",
+                        "require_heat": True,
+                        "require_reward": False,
                         "specify_save_path": "/AV/涩花/无码破解",
                     }
                 ]
@@ -1273,6 +1283,8 @@ class WebConsoleServiceTest(unittest.TestCase):
                     "section_name": "高清中文字幕",
                     "strategy_name": "无码破解",
                     "pattern": "无码破解",
+                    "require_heat": True,
+                    "require_reward": False,
                     "specify_save_path": "/AV/涩花/无码破解",
                 }
             ]
@@ -1280,6 +1292,8 @@ class WebConsoleServiceTest(unittest.TestCase):
         self.assertTrue(result["saved"])
         saved = yaml.safe_load(self.strategy_path.read_text(encoding="utf-8"))
         self.assertEqual(saved["title_regular"][0]["pattern"], "无码破解")
+        self.assertTrue(saved["title_regular"][0]["require_heat"])
+        self.assertFalse(saved["title_regular"][0]["require_reward"])
         self.assertTrue(Path(str(self.strategy_path) + ".bak").is_file())
 
         with self.assertRaises(ValueError):
@@ -1291,6 +1305,205 @@ class WebConsoleServiceTest(unittest.TestCase):
                     "specify_save_path": "",
                 }]
             })
+
+    def test_sehua_list_strategy_supports_heat_and_reward_labels(self):
+        from app.core.sehua_spider import match_strategy, parse_section_page
+
+        original_logger = init.logger
+        init.logger = SimpleNamespace(
+            debug=lambda *args, **kwargs: None,
+            info=lambda *args, **kwargs: None,
+        )
+        html = """
+        <table>
+          <tbody id="normalthread_123">
+            <tr>
+              <td class="common">
+                <a class="s xst" href="thread-123-1-1.html">无码破解 ABC-123</a>
+                <img title="热度: 82" src="hot.gif">
+                <img title="帖子被加分" src="reward.gif">
+              </td>
+              <td class="by">
+                <em><span title="2026-12-28">今天</span></em>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+        """
+        strategy = {
+            "title_regular": [
+                {
+                    "section_name": "高清中文字幕",
+                    "strategy_name": "热门加分",
+                    "pattern": "无码破解",
+                    "require_heat": True,
+                    "require_reward": True,
+                    "specify_save_path": "/AV/涩花/热门",
+                }
+            ]
+        }
+        self.strategy_path.write_text(
+            yaml.safe_dump(strategy, allow_unicode=True, sort_keys=False),
+            encoding="utf-8",
+        )
+
+        try:
+            topics = parse_section_page(
+                html, "2026-12-28", 1, "高清中文字幕"
+            )
+
+            self.assertEqual(len(topics), 1)
+            self.assertTrue(topics[0]["has_heat"])
+            self.assertTrue(topics[0]["has_reward"])
+            matched, save_path = match_strategy(
+                {
+                    "section_name": "高清中文字幕",
+                    "title": "无码破解 ABC-123",
+                    "save_path": "/AV/涩花/默认",
+                    "has_heat": topics[0]["has_heat"],
+                    "has_reward": topics[0]["has_reward"],
+                }
+            )
+            self.assertTrue(matched)
+            self.assertEqual(save_path, "/AV/涩花/热门")
+        finally:
+            init.logger = original_logger
+
+    def test_sehua_label_strategy_rejects_missing_tag_and_keeps_legacy_rule(self):
+        from app.core.sehua_spider import match_strategy
+
+        original_logger = init.logger
+        init.logger = SimpleNamespace(info=lambda *args, **kwargs: None)
+        self.strategy_path.write_text(
+            yaml.safe_dump(
+                {
+                    "title_regular": [
+                        {
+                            "section_name": "高清中文字幕",
+                            "strategy_name": "热门",
+                            "pattern": "无码破解",
+                            "require_heat": True,
+                            "require_reward": False,
+                            "specify_save_path": "/AV/热门",
+                        },
+                        {
+                            "section_name": "高清中文字幕",
+                            "strategy_name": "普通兼容",
+                            "pattern": "无码破解",
+                            "specify_save_path": "/AV/普通",
+                        },
+                    ]
+                },
+                allow_unicode=True,
+                sort_keys=False,
+            ),
+            encoding="utf-8",
+        )
+
+        try:
+            matched, save_path = match_strategy(
+                {
+                    "section_name": "高清中文字幕",
+                    "title": "无码破解 ABC-123",
+                    "save_path": "/AV/默认",
+                    "has_heat": False,
+                    "has_reward": False,
+                }
+            )
+
+            self.assertTrue(matched)
+            self.assertEqual(save_path, "/AV/普通")
+        finally:
+            init.logger = original_logger
+
+    def test_sehua_label_strategy_rejects_when_no_fallback_matches(self):
+        from app.core.sehua_spider import match_strategy
+
+        original_logger = init.logger
+        init.logger = SimpleNamespace(info=lambda *args, **kwargs: None)
+        self.strategy_path.write_text(
+            yaml.safe_dump(
+                {
+                    "title_regular": [
+                        {
+                            "section_name": "高清中文字幕",
+                            "strategy_name": "仅加分",
+                            "pattern": ".+",
+                            "require_reward": True,
+                            "specify_save_path": "/AV/加分",
+                        }
+                    ]
+                },
+                allow_unicode=True,
+                sort_keys=False,
+            ),
+            encoding="utf-8",
+        )
+        try:
+            matched, save_path = match_strategy(
+                {
+                    "section_name": "高清中文字幕",
+                    "title": "普通资源",
+                    "save_path": "/AV/默认",
+                    "has_heat": True,
+                    "has_reward": False,
+                }
+            )
+            self.assertFalse(matched)
+            self.assertEqual(save_path, "")
+        finally:
+            init.logger = original_logger
+
+    def test_empty_sehua_pattern_defaults_to_match_all(self):
+        from app.core.sehua_spider import match_strategy
+
+        original_logger = init.logger
+        init.logger = SimpleNamespace(info=lambda *args, **kwargs: None)
+        self.strategy_path.write_text(
+            yaml.safe_dump(
+                {
+                    "title_regular": [
+                        {
+                            "section_name": "高清中文字幕",
+                            "strategy_name": "全部",
+                            "pattern": "",
+                            "require_heat": False,
+                            "require_reward": False,
+                            "specify_save_path": "/AV/全部",
+                        }
+                    ]
+                },
+                allow_unicode=True,
+                sort_keys=False,
+            ),
+            encoding="utf-8",
+        )
+        try:
+            matched, save_path = match_strategy(
+                {
+                    "section_name": "高清中文字幕",
+                    "title": "任意标题",
+                    "save_path": "/AV/默认",
+                }
+            )
+            self.assertTrue(matched)
+            self.assertEqual(save_path, "/AV/全部")
+
+            preview = preview_config_changes(
+                {
+                    "strategy.title_regular": [
+                        {
+                            "section_name": "高清中文字幕",
+                            "strategy_name": "全部",
+                            "pattern": "",
+                            "specify_save_path": "/AV/全部",
+                        }
+                    ]
+                }
+            )
+            self.assertIn("pattern: .+", preview["final_strategy_yaml"])
+        finally:
+            init.logger = original_logger
 
     def test_health_and_same_origin_controls(self):
         from app.web.server import create_app

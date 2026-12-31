@@ -1,30 +1,119 @@
 # 涩花抓取策略
+#
+# 基本规则：
+# 1. 每条规则按从上到下匹配，命中第一条后使用它的保存目录。
+# 2. 同一条规则内条件是 AND：标题正则 + 热帖条件 + 加分条件必须同时满足。
+# 3. 不同规则之间是 OR：需要“热帖或被加分”时，分别写两条规则。
+# 4. 未配置规则的版块默认全部通过。
+# 5. pattern 留空时自动按 ".+" 处理，表示匹配该版块全部标题。
+# 6. specify_save_path 留空时使用 config.yaml 中该版块的默认目录。
+# 7. require_heat / require_reward 只判断标签是否存在，不判断热度数值或加分数量。
 
-# 标题正则过滤规则，可以设置多个
-# 满足匹配规则的数据将被保存，不满足的则自动放弃
-# 前面的策略如果满足则会被优先匹配
-# 例1：以下规则会只抓取【高清中文字幕】版块下，所有【无码字幕】和【无码破解】的作品并指定保存目录（目录留空则默认保存到版块目录），不满足规则的作品将放弃抓取！
+# 当前启用策略示例：
 title_regular:
-    # 版块名称
+  # 示例 1：只按标题正则分类
   - section_name: 高清中文字幕
-    # 策略名称
     strategy_name: 无码字幕
-    # 正则表达式
     pattern: "无码字幕"
-    # 指定保存目录用于分类，如果留空默认保存到版块目录
+    require_heat: false
+    require_reward: false
     specify_save_path: /AV/涩花/无码字幕
+
+  # 示例 2：普通标题匹配，保存到指定目录
   - section_name: 高清中文字幕
     strategy_name: 无码破解
     pattern: "无码破解"
+    require_heat: false
+    require_reward: false
     specify_save_path: /AV/涩花/无码破解
 
-# 例2：以下规则会爬取【亚洲无码原创】版块下的所有作品。其中[FC2]系列会保存到指定目录，其余作品保存到版块默认目录！
+# ---------------------------------------------------------------------
+# 示例 A：只抓取列表中带“热度”标签的资源
+# title_regular:
+#   - section_name: 高清中文字幕
+#     strategy_name: 热帖资源
+#     pattern: ".+"
+#     require_heat: true
+#     require_reward: false
+#     specify_save_path: /AV/涩花/热门
+
+# ---------------------------------------------------------------------
+# 示例 B：只抓取列表中带“帖子被加分”标签的资源
+# title_regular:
+#   - section_name: 高清中文字幕
+#     strategy_name: 被加分资源
+#     pattern: ".+"
+#     require_heat: false
+#     require_reward: true
+#     specify_save_path: /AV/涩花/加分
+
+# ---------------------------------------------------------------------
+# 示例 C：必须同时带热度和加分标签
+# title_regular:
+#   - section_name: 高清中文字幕
+#     strategy_name: 热门加分资源
+#     pattern: "无码破解"
+#     require_heat: true
+#     require_reward: true
+#     specify_save_path: /AV/涩花/无码破解/热门加分
+
+# ---------------------------------------------------------------------
+# 示例 D：热帖或加分，分别写两条规则实现 OR
+# title_regular:
+#   - section_name: 高清中文字幕
+#     strategy_name: 热帖
+#     pattern: "无码破解"
+#     require_heat: true
+#     require_reward: false
+#     specify_save_path: /AV/涩花/无码破解/热门
+#   - section_name: 高清中文字幕
+#     strategy_name: 被加分
+#     pattern: "无码破解"
+#     require_heat: false
+#     require_reward: true
+#     specify_save_path: /AV/涩花/无码破解/热门
+
+# ---------------------------------------------------------------------
+# 示例 E：热门资源优先分类，其余同标题资源走普通目录
+# title_regular:
+#   - section_name: 高清中文字幕
+#     strategy_name: 热门无码破解
+#     pattern: "无码破解"
+#     require_heat: true
+#     require_reward: false
+#     specify_save_path: /AV/涩花/无码破解/热门
+#   - section_name: 高清中文字幕
+#     strategy_name: 普通无码破解
+#     pattern: "无码破解"
+#     require_heat: false
+#     require_reward: false
+#     specify_save_path: /AV/涩花/无码破解
+
+# ---------------------------------------------------------------------
+# 示例 F：抓取指定版块全部帖子，并使用版块默认目录
+# pattern 留空会自动转换为 .+
 # title_regular:
 #   - section_name: 亚洲无码原创
-#     strategy_name: FC2素人
-#     pattern: 'FC2PPV-+\d+'
-#     specify_save_path: /新增小姐姐/FC2素人
-#   - section_name: 亚洲无码原创
-#     strategy_name: 其他
-#     pattern: ".+"
+#     strategy_name: 全部资源
+#     pattern: ""
+#     require_heat: false
+#     require_reward: false
 #     specify_save_path:
+
+# ---------------------------------------------------------------------
+# 示例 G：按编号分类
+# title_regular:
+#   - section_name: 亚洲无码原创
+#     strategy_name: FC2系列
+#     pattern: 'FC2PPV-*\d+'
+#     require_heat: false
+#     require_reward: false
+#     specify_save_path: /AV/涩花/FC2
+#   - section_name: 亚洲无码原创
+#     strategy_name: 其他资源
+#     pattern: ".+"
+#     require_heat: false
+#     require_reward: false
+#     specify_save_path:
+
+# Web 配置中心会自动显示已有规则；保存时会校验正则是否合法。

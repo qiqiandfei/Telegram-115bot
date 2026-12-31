@@ -19,6 +19,7 @@ from pathlib import Path
 from functools import wraps
 from app.utils.message_queue import add_task_to_queue
 from app.utils.alioss import upload_file_to_oss
+from app.utils.ttl_cache import BoundedTTLCache
 from telegram.helpers import escape_markdown
 
 RISK_THRESHOLD = 0.95
@@ -35,6 +36,7 @@ def handle_token_expiry(func):
         max_retries = 2  # 最大重试次数
         for attempt in range(max_retries):
             try:
+                used_access_token = getattr(self, "access_token", "")
                 # 调用原始函数，获取HTTP响应
                 response = func(self, *args, **kwargs)
                 
@@ -44,7 +46,7 @@ def handle_token_expiry(func):
                         # token需要刷新
                         if attempt < max_retries - 1:  # 还有重试机会
                             init.logger.info("Token需要刷新，正在重试...")
-                            self.refresh_access_token()
+                            self.refresh_access_token(failed_access_token=used_access_token)
                             continue
                         else:
                             init.logger.warn("Token刷新后仍然失败")
@@ -85,14 +87,22 @@ class OpenAPI_115:
     def __init__(self):
         self.access_token = ""
         self.refresh_token = ""
+        self.seed_refresh_token = ""
         self.base_url = "https://proapi.115.com"
         self.lifetime_vip = False
         self.request_count = 0
         self.lock = threading.Lock()
+        self._token_refresh_lock = threading.Lock()
+        self.session = requests.Session()
         self.last_req_time = 0
-        self.file_info_cache = {}
+        self.file_info_cache = BoundedTTLCache(maxsize=2000, ttl=600)
         self.cache_hit = 0
         self.get_token()  # 初始化时获取token
+
+    @staticmethod
+    def _is_valid_config_token(value, placeholder: str) -> bool:
+        text = str(value or "").strip()
+        return bool(text) and text.lower() != placeholder.lower()
         
     def get_token(self):
         if not self.refresh_token or not self.access_token:
@@ -102,20 +112,30 @@ class OpenAPI_115:
                     init.logger.info("正在进入PKCE授权流程，获取refresh_token...")
                     self.auth_pkce(init.bot_config['allowed_user'], app_id)
                 else:
-                    _access_token = init.bot_config.get('access_token', '')
-                    _refresh_token = init.bot_config.get('refresh_token', '')
-                    if _access_token and _refresh_token and \
-                       _access_token.lower() != "your_access_token" and \
-                       _refresh_token.lower() != "your_refresh_token":
+                    _access_token = str(init.bot_config.get('access_token', '') or '').strip()
+                    _refresh_token = str(init.bot_config.get('refresh_token', '') or '').strip()
+                    if (
+                        self._is_valid_config_token(_access_token, "your_access_token")
+                        and self._is_valid_config_token(_refresh_token, "your_refresh_token")
+                    ):
                         self.access_token = _access_token
                         self.refresh_token = _refresh_token
+                        self.seed_refresh_token = _refresh_token
                         init.logger.info("使用配置文件中的access_token和refresh_token")
-                        self.save_token_to_file(self.access_token, self.refresh_token, init.TOKEN_FILE)
+                        self.save_token_to_file(
+                            self.access_token,
+                            self.refresh_token,
+                            init.TOKEN_FILE,
+                            seed_refresh_token=self.seed_refresh_token,
+                        )
             with open(init.TOKEN_FILE, 'r', encoding='utf-8') as f:
                 tokens = json.load(f)
                 # 从文件中读取access_token和refresh_token
                 self.access_token = tokens.get('access_token', '')
                 self.refresh_token = tokens.get('refresh_token', '')
+                self.seed_refresh_token = tokens.get('seed_refresh_token', '')
+            # 启动时检查 config.yaml 是否填入了新的 Token（未变更则沿用轮换凭证）
+            self.sync_token_from_config(verify=False)
         
         
     def auth_pkce(self, sub_user, app_id):
@@ -129,7 +149,7 @@ class OpenAPI_115:
             "code_challenge": challenge,
             "code_challenge_method": "sha256"
         }
-        response = requests.post(f"https://passportapi.115.com/open/authDeviceCode", headers=header, data=data)
+        response = requests.post(f"https://passportapi.115.com/open/authDeviceCode", headers=header, data=data, timeout=15)
         res = response.json()
         if response.status_code == 200:
             uid = res['data']['uid']
@@ -166,7 +186,7 @@ class OpenAPI_115:
             "sign": sign
         }
         while True:
-            response = requests.get(f"https://qrcodeapi.115.com/get/status/", params=params)
+            response = requests.get(f"https://qrcodeapi.115.com/get/status/", params=params, timeout=15)
             if response.status_code == 200:
                 res = response.json()
                 if res['state'] == 0:
@@ -188,7 +208,7 @@ class OpenAPI_115:
                         response = requests.post("https://passportapi.115.com/open/deviceCodeToToken", headers=header, data={
                             "uid": uid,
                             "code_verifier": verifier
-                        })
+                        }, timeout=15)
                         res = response.json()
                         if response.status_code == 200 and 'data' in res:
                             self.access_token = res['data']['access_token']
@@ -199,67 +219,264 @@ class OpenAPI_115:
                             break
               
                         
-    def _load_token_from_file(self):
+    def _load_token_record_from_file(self) -> dict:
         if os.path.exists(init.TOKEN_FILE):
             try:
                 with open(init.TOKEN_FILE, 'r', encoding='utf-8') as f:
-                    tokens = json.load(f)
-                    return tokens.get('access_token', ''), tokens.get('refresh_token', '')
+                    data = json.load(f)
+                    if isinstance(data, dict):
+                        return data
             except Exception as e:
-                init.logger.warn(f"读取Token文件失败: {e}")
-        return "", ""
+                if init.logger:
+                    init.logger.warn(f"读取Token文件失败: {e}")
+        return {}
 
-    def refresh_access_token(self):
-        # 1. 尝试从文件加载最新Token
-        file_access_token, file_refresh_token = self._load_token_from_file()
-        
-        # 如果文件中的refresh_token与内存中的不一致，说明文件已被其他进程/线程更新
-        if file_refresh_token and file_refresh_token != self.refresh_token:
-            init.logger.info("发现本地Token文件已更新，加载新Token...")
-            self.access_token = file_access_token
-            self.refresh_token = file_refresh_token
-            return
+    def _load_token_from_file(self):
+        tokens = self._load_token_record_from_file()
+        return tokens.get('access_token', ''), tokens.get('refresh_token', '')
 
-        if not self.refresh_token:
-            # 如果内存无token，且文件也无token（或文件不存在）
-            if not file_refresh_token:
-                init.logger.warn("请先进行授权，获取refresh_token！")
-                add_task_to_queue(init.bot_config['allowed_user'], "/app/images/male023.png", "请先进行授权，获取refresh_token！")
-                return
-            # 如果内存无token但文件有
-            self.access_token = file_access_token
-            self.refresh_token = file_refresh_token
-        
-        header = {
-            "Content-Type": "application/x-www-form-urlencoded",
-            "User-Agent": init.USER_AGENT
+    def verify_token(self, access_token: str = None):
+        """轻量校验指定 access_token 是否可用，不触发自动刷新。"""
+        token_to_test = str(access_token or self.access_token or "").strip()
+        if not token_to_test:
+            return False, "access_token 为空"
+        headers = {
+            "Authorization": f"Bearer {token_to_test}",
+            "User-Agent": init.USER_AGENT,
         }
-        
-        url = "https://passportapi.115.com/open/refreshToken"
-        data = {
-            "refresh_token": self.refresh_token
-        }
-        
+        http_client = getattr(self, "session", None) or requests
         try:
-            response = requests.post(url, headers=header, data=data)
-            res = response.json()
+            response = http_client.get(
+                f"{self.base_url}/open/user/info",
+                headers=headers,
+                timeout=15,
+            )
+            if response.status_code != 200:
+                return False, f"HTTP {response.status_code}"
+            payload = response.json()
         except Exception as e:
-            init.logger.warn(f"刷新Token请求异常: {e}")
-            raise
+            return False, str(e)
+        if isinstance(payload, dict) and payload.get("state"):
+            data = payload.get("data") or {}
+            user_name = str(data.get("user_name") or "")
+            return True, user_name
+        msg = payload.get("message") if isinstance(payload, dict) else "响应异常"
+        return False, str(msg or "Token 无效")
 
-        if response.status_code == 200 and isinstance(res, dict) and res.get('state'):
-            data = res.get('data')
-            if isinstance(data, dict) and data.get('access_token'):
-                self.access_token = data['access_token']
-                self.refresh_token = data['refresh_token']
-                self.save_token_to_file(self.access_token, self.refresh_token, init.TOKEN_FILE)
-                init.logger.info("Access token 更新成功.")
+    def sync_token_from_config(self, verify: bool = False) -> dict:
+        """
+        对比 config.yaml 中的 refresh_token 与 115_tokens.json 里的 seed_refresh_token：
+        - 相同：说明用户未换新 Token，继续沿用 115_tokens.json 中最新轮换的凭证；
+        - 不同（且 config 中为有效新值）：说明用户主动更换了 Token，立即热更新并落盘。
+        """
+        token_lock = getattr(self, "_token_refresh_lock", None)
+        if token_lock is None:
+            token_lock = threading.Lock()
+            self._token_refresh_lock = token_lock
+
+        with token_lock:
+            cfg_access = str(init.bot_config.get('access_token', '') or '').strip()
+            cfg_refresh = str(init.bot_config.get('refresh_token', '') or '').strip()
+            cfg_valid = (
+                self._is_valid_config_token(cfg_access, "your_access_token")
+                and self._is_valid_config_token(cfg_refresh, "your_refresh_token")
+            )
+
+            record = self._load_token_record_from_file()
+            has_existing_token = bool(record.get("access_token") and record.get("refresh_token"))
+
+            # 兼容老版本 115_tokens.json（缺少 seed_refresh_token 字段）：
+            # 仅补录种子指纹，绝不覆盖正在正常轮换的 Token
+            if has_existing_token and "seed_refresh_token" not in record:
+                initial_seed = cfg_refresh if cfg_valid else ""
+                self.seed_refresh_token = initial_seed
+                self.save_token_to_file(
+                    record["access_token"],
+                    record["refresh_token"],
+                    init.TOKEN_FILE,
+                    seed_refresh_token=initial_seed,
+                )
+                return {
+                    "updated": False,
+                    "verified": None,
+                    "user_name": "",
+                    "message": "已为旧版 Token 文件补录配置指纹，继续沿用当前轮换凭证",
+                }
+
+            if not cfg_valid:
+                return {
+                    "updated": False,
+                    "verified": None,
+                    "user_name": "",
+                    "message": "配置文件未设置自定义 Token，继续沿用当前凭证",
+                }
+
+            current_seed = str(record.get("seed_refresh_token") or "")
+            if has_existing_token and cfg_refresh == current_seed:
+                self.seed_refresh_token = current_seed
+                return {
+                    "updated": False,
+                    "verified": None,
+                    "user_name": "",
+                    "message": "配置中的 Token 未变化，继续沿用当前轮换凭证",
+                }
+
+            # 检测到用户在 config.yaml 中提供了新的 Token，执行热替换
+            self.access_token = cfg_access
+            self.refresh_token = cfg_refresh
+            self.seed_refresh_token = cfg_refresh
+            self.save_token_to_file(
+                self.access_token,
+                self.refresh_token,
+                init.TOKEN_FILE,
+                seed_refresh_token=cfg_refresh,
+            )
+            if init.logger:
+                init.logger.info("检测到 config.yaml 中存在新的 115 Token，已热更新并写入 Token 文件")
+
+        verified = None
+        user_name = ""
+        message = "检测到新 115 Token，已热更新"
+        if verify:
+            ok, info = self.verify_token(self.access_token)
+            verified = ok
+            if ok:
+                user_name = info
+                message = f"检测到新 115 Token，已热更新并验证生效{f'（{user_name}）' if user_name else ''}"
             else:
-                init.logger.warn(f"Access token 更新失败: 响应数据异常 - {res}")
-                raise Exception(f"Failed to refresh access token: invalid data format")
-        else:
-            init.logger.warn(f"Access token 更新失败: {res}")
-            raise Exception(f"Failed to refresh access token: {res.get('message', 'unknown error')}")
+                message = f"检测到新 115 Token 已写入，但接口验证未通过: {info}"
+        return {
+            "updated": True,
+            "verified": verified,
+            "user_name": user_name,
+            "message": message,
+        }
+
+    def update_tokens_manually(
+        self,
+        access_token: str,
+        refresh_token: str,
+        verify: bool = True,
+    ) -> dict:
+        """通过 Web 控制台直接热更新 115 Token（先验活再原子落盘，不破坏已有配置指纹）。"""
+        new_access = str(access_token or "").strip()
+        new_refresh = str(refresh_token or "").strip()
+        if not (
+            self._is_valid_config_token(new_access, "your_access_token")
+            and self._is_valid_config_token(new_refresh, "your_refresh_token")
+        ):
+            return {
+                "ok": False,
+                "verified": False,
+                "user_name": "",
+                "message": "请填入有效的 access_token 和 refresh_token",
+            }
+
+        user_name = ""
+        if verify:
+            ok, info = self.verify_token(new_access)
+            if not ok:
+                return {
+                    "ok": False,
+                    "verified": False,
+                    "user_name": "",
+                    "message": f"新 Token 验证失败（未覆盖现有凭证）: {info}",
+                }
+            user_name = info
+
+        token_lock = getattr(self, "_token_refresh_lock", None)
+        if token_lock is None:
+            token_lock = threading.Lock()
+            self._token_refresh_lock = token_lock
+
+        with token_lock:
+            self.access_token = new_access
+            self.refresh_token = new_refresh
+            # 保留原有 seed_refresh_token，避免与 config.yaml 冲突
+            self.save_token_to_file(
+                self.access_token,
+                self.refresh_token,
+                init.TOKEN_FILE,
+                seed_refresh_token=None,
+            )
+            if init.logger:
+                init.logger.info("已通过控制台热更新 115 Token")
+
+        return {
+            "ok": True,
+            "verified": bool(verify),
+            "user_name": user_name,
+            "message": f"115 Token 已热更新并验证生效{f'（{user_name}）' if user_name else ''}"
+            if verify
+            else "115 Token 已热更新",
+        }
+
+    def refresh_access_token(self, failed_access_token: str = None):
+        token_lock = getattr(self, "_token_refresh_lock", None)
+        if token_lock is None:
+            token_lock = threading.Lock()
+            self._token_refresh_lock = token_lock
+
+        with token_lock:
+            # 双重检查：若其他线程已在等待锁期间刷新了 access_token，直接复用新 token
+            if (
+                failed_access_token
+                and self.access_token
+                and self.access_token != failed_access_token
+            ):
+                init.logger.info("Access token 已被其他线程刷新，直接复用新 Token")
+                return
+
+            # 1. 尝试从文件加载最新Token
+            file_access_token, file_refresh_token = self._load_token_from_file()
+            
+            # 如果文件中的refresh_token与内存中的不一致，说明文件已被其他进程/线程更新
+            if file_refresh_token and file_refresh_token != self.refresh_token:
+                init.logger.info("发现本地Token文件已更新，加载新Token...")
+                self.access_token = file_access_token
+                self.refresh_token = file_refresh_token
+                return
+
+            if not self.refresh_token:
+                # 如果内存无token，且文件也无token（或文件不存在）
+                if not file_refresh_token:
+                    init.logger.warn("请先进行授权，获取refresh_token！")
+                    add_task_to_queue(init.bot_config['allowed_user'], "/app/images/male023.png", "请先进行授权，获取refresh_token！")
+                    return
+                # 如果内存无token但文件有
+                self.access_token = file_access_token
+                self.refresh_token = file_refresh_token
+            
+            header = {
+                "Content-Type": "application/x-www-form-urlencoded",
+                "User-Agent": init.USER_AGENT
+            }
+            
+            url = "https://passportapi.115.com/open/refreshToken"
+            data = {
+                "refresh_token": self.refresh_token
+            }
+            
+            try:
+                response = requests.post(url, headers=header, data=data, timeout=15)
+                res = response.json()
+            except Exception as e:
+                init.logger.warn(f"刷新Token请求异常: {e}")
+                raise
+
+            if response.status_code == 200 and isinstance(res, dict) and res.get('state'):
+                data = res.get('data')
+                if isinstance(data, dict) and data.get('access_token'):
+                    self.access_token = data['access_token']
+                    self.refresh_token = data['refresh_token']
+                    self.save_token_to_file(self.access_token, self.refresh_token, init.TOKEN_FILE)
+                    init.logger.info("Access token 更新成功.")
+                else:
+                    init.logger.warn(f"Access token 更新失败: 响应数据异常 - {res}")
+                    raise Exception(f"Failed to refresh access token: invalid data format")
+            else:
+                init.logger.warn(f"Access token 更新失败: {res}")
+                raise Exception(f"Failed to refresh access token: {res.get('message', 'unknown error')}")
         
 
     def _get_headers(self):
@@ -288,14 +505,20 @@ class OpenAPI_115:
             if headers is None:
                 headers = self._get_headers()
         
+        http_client = getattr(self, "session", None) or requests
         if method.upper() == 'GET':
-            response = requests.get(url, headers=headers, params=params)
+            response = http_client.get(url, headers=headers, params=params, timeout=30)
         elif method.upper() == 'POST':
-            response = requests.post(url, headers=headers, data=data)
+            response = http_client.post(url, headers=headers, data=data, timeout=30)
         else:
             raise ValueError(f"不支持的HTTP方法: {method}")
         if response.status_code == 200:
-            return response.json()
+            try:
+                return response.json()
+            except ValueError as e:
+                snippet = (response.text or "")[:200]
+                init.logger.warn(f"API响应非合法JSON: {e} - {snippet}")
+                return {"code": -1, "message": f"Invalid JSON response: {snippet}"}
         else:
             init.logger.warn(f"API请求失败: {response.status_code} - {response.text}")
             return {"code": response.status_code, "message": response.text}
@@ -1332,8 +1555,11 @@ class OpenAPI_115:
             elif str(less_than).upper().endswith("G"):
                 byte_size = int(less_than[:-1]) * 1024 * 1024 * 1024
         
-        # 找到所有垃圾文件
-        junk_file_list = self.find_all_junk_files(file_info['file_id'], 0, byte_size)
+        # 找到所有小于扫描上限的候选文件，再用智能规则（非媒体/跨目录同SHA1广告/历史黑名单/极小广告片）精准筛选
+        from app.utils.junk_filter import select_junk_files
+
+        candidate_files = self.find_all_junk_files(file_info['file_id'], 0, byte_size)
+        junk_file_list = select_junk_files(candidate_files)
         if not junk_file_list:
             init.logger.info(f"[{path}]下没有找到需要清理的垃圾文件！")
             return True
@@ -1400,7 +1626,7 @@ class OpenAPI_115:
         # 获取当前页的文件列表
         current_files = self.get_file_list(params)
         if current_files is None:
-            raise RuntimeError(f"查找完成视频失败: {path}")
+            raise RuntimeError(f"查找垃圾文件失败: cid={cid}")
         
         # 如果API调用失败或没有获取到文件，说明已经到末尾或出现错误
         if not current_files:
@@ -1611,11 +1837,51 @@ class OpenAPI_115:
         
             
     @staticmethod
-    def save_token_to_file(access_token: str, refresh_token: str, file_path: str):
-        """将access_token和refresh_token保存到文件"""
-        with open(file_path, 'w', encoding='utf-8') as f:
-            json.dump({"access_token": access_token, "refresh_token": refresh_token}, f)
-        init.logger.info(f"Tokens saved to {file_path}")
+    def save_token_to_file(
+        access_token: str,
+        refresh_token: str,
+        file_path: str,
+        seed_refresh_token: str = None,
+    ):
+        """原子化将access_token和refresh_token保存到文件，并保留 seed_refresh_token 指纹"""
+        resolved_seed = seed_refresh_token
+        if resolved_seed is None and os.path.exists(file_path):
+            try:
+                with open(file_path, 'r', encoding='utf-8') as existing_f:
+                    existing_data = json.load(existing_f)
+                    if isinstance(existing_data, dict) and "seed_refresh_token" in existing_data:
+                        resolved_seed = existing_data.get("seed_refresh_token", "")
+            except Exception:
+                pass
+        payload = {
+            "access_token": access_token,
+            "refresh_token": refresh_token,
+        }
+        if resolved_seed is not None:
+            payload["seed_refresh_token"] = resolved_seed
+
+        parent_dir = os.path.dirname(os.path.abspath(file_path))
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
+        tmp_path = f"{file_path}.tmp.{os.getpid()}.{threading.get_ident()}"
+        try:
+            with open(tmp_path, 'w', encoding='utf-8') as f:
+                json.dump(payload, f)
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except OSError:
+                    pass
+            os.replace(tmp_path, file_path)
+        except Exception:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
+            raise
+        if init.logger:
+            init.logger.info(f"Tokens saved to {file_path}")
         
     @staticmethod
     def get_challenge() -> str:

@@ -28,8 +28,8 @@ import {
   Typography,
   message,
 } from 'antd'
-import { getConfig, previewConfig, saveConfig } from '../api'
-import type { ConfigField, ConfigPreview, ConfigSchema } from '../api'
+import { getConfig, previewConfig, saveConfig, testStrategyRules } from '../api'
+import type { ConfigField, ConfigPreview, ConfigSchema, StrategyTestResult } from '../api'
 
 const { Title, Text, Paragraph } = Typography
 
@@ -121,6 +121,146 @@ function FieldControl({
   )
 }
 
+function StrategyRuleTester({
+  rules,
+  sectionOptions,
+}: {
+  rules: Array<Record<string, unknown>>
+  sectionOptions: string[]
+}) {
+  const [section, setSection] = useState(sectionOptions[0] || '国产原创')
+  const [title, setTitle] = useState('')
+  const [hasHeat, setHasHeat] = useState(false)
+  const [hasReward, setHasReward] = useState(false)
+  const [testing, setTesting] = useState(false)
+  const [result, setResult] = useState<StrategyTestResult | null>(null)
+  const [testError, setTestError] = useState('')
+
+  async function runTest() {
+    if (!title.trim()) {
+      setTestError('请先输入一个测试标题')
+      return
+    }
+    setTesting(true)
+    setTestError('')
+    try {
+      const data = await testStrategyRules({
+        section_name: section,
+        title: title.trim(),
+        has_heat: hasHeat,
+        has_reward: hasReward,
+        rules,
+      })
+      setResult(data)
+    } catch (reason) {
+      setTestError((reason as Error).message)
+    } finally {
+      setTesting(false)
+    }
+  }
+
+  return (
+    <Card
+      size="small"
+      style={{ marginTop: 12 }}
+      title="🧪 抓取策略在线测试器（实时按当前编辑中的规则验证，无需先保存）"
+    >
+      <Space direction="vertical" size={10} style={{ width: '100%' }}>
+        <Space wrap style={{ width: '100%' }}>
+          <Select
+            value={section}
+            style={{ width: 150 }}
+            onChange={setSection}
+            options={(sectionOptions.length
+              ? sectionOptions
+              : ['国产原创', '亚洲无码原创', '亚洲有码原创', '高清中文字幕']
+            ).map((opt) => ({ value: opt, label: opt }))}
+          />
+          <Input
+            style={{ minWidth: 320, flex: 1 }}
+            placeholder="输入帖子标题，例如：【AI增强】XXX 1080P 中文字幕"
+            value={title}
+            onChange={(event) => setTitle(event.target.value)}
+            onPressEnter={runTest}
+          />
+          <Space size={4}>
+            <Text type="secondary">有热度</Text>
+            <Switch size="small" checked={hasHeat} onChange={setHasHeat} />
+          </Space>
+          <Space size={4}>
+            <Text type="secondary">有加分</Text>
+            <Switch size="small" checked={hasReward} onChange={setHasReward} />
+          </Space>
+          <Button type="primary" loading={testing} onClick={runTest}>
+            立即测试
+          </Button>
+        </Space>
+
+        {testError && <Alert type="error" showIcon message={testError} />}
+
+        {result && (
+          <Space direction="vertical" size={8} style={{ width: '100%' }}>
+            <Alert
+              type={result.allowed ? 'success' : 'warning'}
+              showIcon
+              message={result.allowed ? `允许抓取 · ${result.reason}` : `将被过滤 · ${result.reason}`}
+              description={
+                result.allowed && result.save_path
+                  ? `最终保存目录：${result.save_path}`
+                  : undefined
+              }
+            />
+            {result.evaluations.length > 0 && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                {result.evaluations.map((ev) => {
+                  const isEffective = result.matched_rule?.index === ev.index
+                  return (
+                    <div
+                      key={`${ev.index}-${ev.strategy_name}`}
+                      style={{
+                        display: 'flex',
+                        flexWrap: 'wrap',
+                        alignItems: 'center',
+                        gap: 8,
+                        padding: '6px 10px',
+                        borderRadius: 6,
+                        border: '1px solid var(--ant-color-border-secondary, rgba(128,128,128,0.2))',
+                      }}
+                    >
+                      <Tag color={isEffective ? 'success' : ev.matched ? 'cyan' : 'default'}>
+                        {isEffective ? '命中（生效）' : ev.matched ? '也命中' : '未命中'}
+                      </Tag>
+                    <Text strong>{ev.strategy_name}</Text>
+                    <Text code>{ev.pattern}</Text>
+                    {ev.error ? (
+                      <Tag color="error">{ev.error}</Tag>
+                    ) : (
+                      <Tag color={ev.pattern_matched ? 'green' : 'red'}>
+                        {ev.pattern_matched ? '正则匹配' : '正则不匹配'}
+                      </Tag>
+                    )}
+                    {ev.require_heat && (
+                      <Tag color={ev.heat_ok ? 'green' : 'orange'}>
+                        {ev.heat_ok ? '热度满足' : '缺少热度'}
+                      </Tag>
+                    )}
+                      {ev.require_reward && (
+                        <Tag color={ev.reward_ok ? 'green' : 'orange'}>
+                          {ev.reward_ok ? '加分满足' : '缺少加分'}
+                        </Tag>
+                      )}
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+          </Space>
+        )}
+      </Space>
+    </Card>
+  )
+}
+
 function PathListEditor({
   field,
   value,
@@ -148,9 +288,16 @@ function PathListEditor({
         <div className="path-list-row" key={`${field.path}-${index}`}>
           <span className="path-list-index">{String(index + 1).padStart(2, '0')}</span>
           <div
-            className={`path-list-fields ${field.path === 'rsshub.javbus.category' ? 'path-list-fields-javbus' : ''}`}
-            style={
+            className={`path-list-fields ${
               field.path === 'rsshub.javbus.category'
+                ? 'path-list-fields-javbus'
+                : field.path === 'strategy.title_regular'
+                  ? 'path-list-fields-strategy'
+                  : ''
+            }`}
+            style={
+              field.path === 'rsshub.javbus.category' ||
+              field.path === 'strategy.title_regular'
                 ? { gridTemplateColumns: columns.map((column) => column.width ?? '1fr').join(' ') }
                 : undefined
             }
@@ -196,6 +343,8 @@ function PathListEditor({
                         ? column.type === 'optional-path'
                           ? '留空则使用版块默认目录'
                           : '/完整/115/路径'
+                        : column.type === 'regex' && field.path === 'strategy.title_regular'
+                          ? '留空时全量匹配（.+）'
                         : column.label
                     }
                     onChange={(event) => updateItem(index, column.key, event.target.value)}
@@ -234,6 +383,14 @@ function PathListEditor({
       >
         添加配置项
       </Button>
+      {field.path === 'strategy.title_regular' && (
+        <StrategyRuleTester
+          rules={items as Array<Record<string, unknown>>}
+          sectionOptions={
+            columns.find((col) => col.key === 'section_name')?.options ?? []
+          }
+        />
+      )}
     </div>
   )
 }

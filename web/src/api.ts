@@ -347,8 +347,49 @@ export function logout() {
   return request<Session>('/auth/logout', { method: 'POST' })
 }
 
+export interface Cloud115Overview {
+  available: boolean
+  user_name: string
+  vip_level: string
+  vip_expire: string
+  quota: {
+    used: number
+    total: number
+    remaining: number
+    percent: number
+  } | null
+  space: {
+    used_format: string
+    total_format: string
+    remain_format: string
+    percent: number
+  } | null
+  fetched_at: string
+  error: string | null
+}
+
 export function getDashboard(days: number, bucket: 'day' | 'week' | 'month') {
   return request<DashboardSummary>(`/dashboard/summary?days=${days}&bucket=${bucket}`)
+}
+
+export function get115Overview(refresh = false) {
+  return request<Cloud115Overview>(
+    `/dashboard/115-overview?refresh=${refresh ? 'true' : 'false'}&t=${Date.now()}`,
+  )
+}
+
+export interface Update115TokenResponse {
+  ok: boolean
+  verified: boolean
+  user_name: string
+  message: string
+}
+
+export function update115Token(access_token: string, refresh_token: string, verify = true) {
+  return request<Update115TokenResponse>('/dashboard/115-token', {
+    method: 'POST',
+    body: JSON.stringify({ access_token, refresh_token, verify }),
+  })
 }
 
 export function getTasks(
@@ -417,19 +458,90 @@ export function getSubscriptions() {
   return request<{ items: Subscription[] }>('/subscriptions')
 }
 
+export interface LogAlertItem {
+  level: 'CRITICAL' | 'ERROR' | 'WARNING'
+  module: string
+  count: number
+  last_seen: string
+  sample: string
+  keyword: string
+}
+
+export interface LogAlertsResponse {
+  hours: number
+  error_count: number
+  warning_count: number
+  total_count: number
+  items: LogAlertItem[]
+}
+
+export interface StrategyRuleEvaluation {
+  index: number
+  strategy_name: string
+  section_name: string
+  pattern: string
+  require_heat: boolean
+  require_reward: boolean
+  specify_save_path: string
+  pattern_matched: boolean
+  heat_ok: boolean
+  reward_ok: boolean
+  matched: boolean
+  error: string | null
+}
+
+export interface StrategyTestResult {
+  allowed: boolean
+  reason: string
+  matched_rule: StrategyRuleEvaluation | null
+  save_path: string
+  section_rule_count: number
+  evaluations: StrategyRuleEvaluation[]
+}
+
 export function getHealth() {
   return request<Health>('/health')
 }
 
-export function getLogs(level: string, limit: number) {
+export function getLogs(
+  level: string,
+  limit: number,
+  keyword = '',
+  module = 'all',
+) {
+  const params = new URLSearchParams({
+    level,
+    limit: String(limit),
+    module,
+    t: String(Date.now()),
+  })
+  if (keyword.trim()) params.set('keyword', keyword.trim())
   return request<{
     lines: string[]
     path: string
     modified_at: string | null
     size: number
-  }>(
-    `/logs?level=${encodeURIComponent(level)}&limit=${limit}&t=${Date.now()}`,
+    total_matched?: number
+  }>(`/logs?${params}`)
+}
+
+export function getLogAlerts(hours = 24, limit = 12) {
+  return request<LogAlertsResponse>(
+    `/logs/alerts?hours=${hours}&limit=${limit}&t=${Date.now()}`,
   )
+}
+
+export function testStrategyRules(payload: {
+  section_name: string
+  title: string
+  has_heat: boolean
+  has_reward: boolean
+  rules?: Array<Record<string, unknown>>
+}) {
+  return request<StrategyTestResult>('/config/strategy/test', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
 }
 
 export function applyTaskAction(
@@ -537,5 +649,223 @@ export function cancelTelegramSession(requestId: string) {
   return request<{ cancelled: boolean }>('/telegram-session/cancel', {
     method: 'POST',
     body: JSON.stringify({ request_id: requestId }),
+  })
+}
+
+export interface MediaVaultItem {
+  id: number
+  media_id: number
+  source_type: string
+  download_url: string
+  url_hash: string
+  season: number | null
+  episode_label: string
+  quality: string
+  size: string
+  file_name: string
+  save_path: string
+  downloaded_at: string
+}
+
+export interface MediaVaultEntry {
+  id: number
+  media_type: 'movie' | 'series'
+  tmdb_id: number | null
+  title: string
+  original_title: string
+  year: string
+  release_date: string
+  country: string
+  actors: string
+  genres: string
+  category_name: string
+  save_path: string
+  poster_url: string
+  rating: number
+  overview: string
+  note: string
+  source: string
+  item_count: number
+  last_downloaded_at: string
+  created_at: string
+  items: MediaVaultItem[]
+}
+
+export interface QuickOfflineCategory {
+  group: string
+  name: string
+  path: string
+  media_type: 'movie' | 'series'
+}
+
+export interface SeriesPlanFile {
+  source_name: string
+  episode: string
+  target_name: string
+}
+
+export interface SeriesPendingReview {
+  task_id: string
+  resource_name: string
+  source_path: string
+  save_path: string
+  link: string
+  series_name: string
+  season: number
+  files: SeriesPlanFile[]
+}
+
+export function getMediaVaultFilters() {
+  return request<{ categories: string[]; years: string[] }>('/media-vault/filters')
+}
+
+export function getMediaVault(params: {
+  page: number
+  page_size: number
+  media_type: 'all' | 'movie' | 'series'
+  category_name?: string
+  year?: string
+  keyword?: string
+}) {
+  const query = new URLSearchParams({
+    page: String(params.page),
+    page_size: String(params.page_size),
+    media_type: params.media_type,
+  })
+  if (params.category_name) query.set('category_name', params.category_name)
+  if (params.year) query.set('year', params.year)
+  if (params.keyword?.trim()) query.set('keyword', params.keyword.trim())
+  return request<{
+    items: MediaVaultEntry[]
+    total: number
+    page: number
+    page_size: number
+  }>(`/media-vault?${query}`)
+}
+
+export function createMediaVaultItem(payload: {
+  media_type: 'movie' | 'series'
+  title: string
+  download_url: string
+  save_path?: string
+  category_name?: string
+  year?: string
+  season?: number | null
+  episode_label?: string
+  quality?: string
+  size?: string
+}) {
+  return request<{ media_id: number }>('/media-vault/items', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export function updateMediaVaultNote(mediaId: number, note: string) {
+  return request<{ updated: boolean }>(`/media-vault/${mediaId}/note`, {
+    method: 'PATCH',
+    body: JSON.stringify({ note }),
+  })
+}
+
+export function refreshMediaVaultTmdb(mediaId: number) {
+  return request<MediaVaultEntry>(`/media-vault/${mediaId}/refresh-tmdb`, {
+    method: 'POST',
+  })
+}
+
+export function deleteMediaVaultEntry(mediaId: number) {
+  return request<{ deleted: boolean }>(`/media-vault/${mediaId}`, {
+    method: 'DELETE',
+  })
+}
+
+export function deleteMediaVaultItem(itemId: number) {
+  return request<{ deleted: boolean }>(`/media-vault/items/${itemId}`, {
+    method: 'DELETE',
+  })
+}
+
+export function getMediaShareText(mediaIds: number[]) {
+  return request<{ text: string }>('/media-vault/share-text', {
+    method: 'POST',
+    body: JSON.stringify({ media_ids: mediaIds }),
+  })
+}
+
+export function sendMediaShareToTelegram(mediaIds: number[]) {
+  return request<{ sent: boolean; length: number }>('/media-vault/share/telegram', {
+    method: 'POST',
+    body: JSON.stringify({ media_ids: mediaIds }),
+  })
+}
+
+export function getQuickOfflineCategories() {
+  return request<{ items: QuickOfflineCategory[] }>('/quick-offline/categories')
+}
+
+export function submitQuickOffline(payload: {
+  links: string[]
+  save_path: string
+  media_type: 'movie' | 'series'
+  season?: number | null
+  title?: string
+}) {
+  return request<{
+    submitted: number
+    failed: number
+    invalid: string[]
+    save_path: string
+    mode: string
+  }>('/quick-offline/submit', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export function getPendingSeriesReviews() {
+  return request<{ items: SeriesPendingReview[] }>('/series-organizer/pending')
+}
+
+export function previewSeriesOrganize(payload: {
+  source_path: string
+  save_path: string
+  series_name?: string
+  season: number
+  episode_overrides?: string[]
+  filenames?: string[]
+}) {
+  return request<{
+    source_path: string
+    save_path: string
+    series_name: string
+    season: number
+    season_path: string
+    files: SeriesPlanFile[]
+  }>('/series-organizer/preview', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export function applySeriesOrganize(payload: {
+  source_path: string
+  save_path: string
+  series_name: string
+  season: number
+  files: string[]
+  episodes: string[]
+  task_id?: string | null
+  download_url?: string
+}) {
+  return request<{
+    season_path: string
+    created: string[]
+    skipped: string[]
+    strm_written: number
+    emby_notified: boolean
+  }>('/series-organizer/apply', {
+    method: 'POST',
+    body: JSON.stringify(payload),
   })
 }

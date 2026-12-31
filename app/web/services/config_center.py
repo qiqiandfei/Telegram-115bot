@@ -128,7 +128,7 @@ FIELD_GROUPS = [
             },
             {
                 "title": "标题过滤与分类策略",
-                "description": "策略保存在独立的 crawling_strategy.yaml。某个版块只要配置规则，就只入库匹配标题；未配置规则的版块默认全部通过。多条规则按顺序匹配，首条命中的规则决定保存目录。",
+                "description": "策略保存在独立的 crawling_strategy.yaml。支持标题正则，并可要求帖子带有“热度”或“被加分”标签。同一规则内条件同时满足；未配置标签条件的旧规则行为不变。",
                 "fields": [
                     _field(
                         "strategy.title_regular",
@@ -137,10 +137,12 @@ FIELD_GROUPS = [
                         "path-list",
                         storage="strategy",
                         columns=[
-                            {"key": "section_name", "label": "应用版块", "type": "select"},
-                            {"key": "strategy_name", "label": "策略名称"},
-                            {"key": "pattern", "label": "标题正则", "type": "regex"},
-                            {"key": "specify_save_path", "label": "分类目录（可空）", "type": "optional-path"},
+                            {"key": "section_name", "label": "应用版块", "type": "select", "width": "minmax(170px, 0.9fr)"},
+                            {"key": "strategy_name", "label": "策略名称", "width": "minmax(140px, 0.7fr)"},
+                            {"key": "pattern", "label": "标题正则", "type": "regex", "width": "minmax(320px, 1.35fr)"},
+                            {"key": "require_heat", "label": "热帖", "type": "boolean", "width": "64px"},
+                            {"key": "require_reward", "label": "被加分", "type": "boolean", "width": "64px"},
+                            {"key": "specify_save_path", "label": "分类目录（可空）", "type": "optional-path", "width": "minmax(280px, 1fr)"},
                         ],
                     ),
                 ],
@@ -241,8 +243,8 @@ FIELD_GROUPS = [
                 "title": "文件清理与额度保护",
                 "description": "控制完成目录的垃圾清理以及自动离线任务的额度消耗上限。",
                 "fields": [
-                    _field("clean_policy.switch", "离线后自动清理", "开启后按照小文件阈值清理下载目录中的垃圾文件。", "select", options=["on", "off"]),
-                    _field("clean_policy.less_than", "小文件阈值", "小于该大小的文件会被视为垃圾，例如 400M。", "text"),
+                    _field("clean_policy.switch", "离线后自动清理", "开启后自动清理非媒体垃圾、跨目录重复广告视频与极小广告片，保护正常短视频不被误删。", "select", options=["on", "off"]),
+                    _field("clean_policy.less_than", "垃圾扫描上限", "仅扫描小于该大小的文件作为清理候选（例如 300M），不误删正常短视频正片。", "text"),
                     _field("offline_protection.enable", "启用离线额度保护", "额度接近阈值后停止新的自动离线任务，手动离线不受影响。", "switch"),
                     _field("offline_protection.reserve_quota", "预留离线额度百分比", "保留指定比例的月度离线额度。", "number"),
                     _field("offline_protection.hard_timeout_hours", "挂起判定小时", "任务运行超过该时长后视为挂起。", "number"),
@@ -482,6 +484,8 @@ def _coerce_list(path: str, value: Any) -> list[dict[str, Any]]:
                         raise ValueError(f"{path}[{index}].{key} 必须使用 / 开头的绝对路径")
                 else:
                     item[key] = str(raw_column).strip()
+                    if path == "strategy.title_regular" and key == "pattern" and not item[key]:
+                        item[key] = ".+"
                     if not item[key]:
                         raise ValueError(f"{path}[{index}].{key} 不能为空")
                     if column.get("type") == "select" and column.get("options") and item[key] not in column["options"]:
@@ -695,6 +699,20 @@ def save_config_changes(username: str, changes: dict[str, Any]) -> dict[str, Any
         raise
 
     init.bot_config = updated
+    token_sync_result = None
+    if (
+        init.openapi_115 is not None
+        and any(path in {"access_token", "refresh_token"} for path in result["changes"])
+    ):
+        try:
+            token_sync_result = init.openapi_115.sync_token_from_config(verify=True)
+            if token_sync_result.get("updated"):
+                from app.web.services.dashboard import invalidate_115_overview_cache
+                invalidate_115_overview_cache()
+        except Exception as error:
+            if init.logger:
+                init.logger.warning(f"115 Token 热更新失败: {error}")
+
     if any(
         path.endswith(".cron")
         for path in result["changes"]
@@ -707,7 +725,15 @@ def save_config_changes(username: str, changes: dict[str, Any]) -> dict[str, Any
             if init.logger:
                 init.logger.warning(f"定时任务热重载失败: {error}")
 
-    restart_required = any(item["restart_required"] for item in result["changes"].values())
+    restart_required = any(
+        item["restart_required"]
+        for path, item in result["changes"].items()
+        if not (
+            token_sync_result
+            and token_sync_result.get("updated")
+            and path in {"access_token", "refresh_token"}
+        )
+    )
     _record_audit(
         username,
         "config.save",
@@ -726,4 +752,114 @@ def save_config_changes(username: str, changes: dict[str, Any]) -> dict[str, Any
         "backup_path": str(backup_path),
         "strategy_path": str(strategy_path),
         "strategy_backup_path": str(strategy_backup_path) if strategy_backup_path.is_file() else None,
+    }
+
+
+def test_strategy_rules(
+    *,
+    section_name: str,
+    title: str,
+    has_heat: bool = False,
+    has_reward: bool = False,
+    rules: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Evaluate a sample title against crawling_strategy rules without saving."""
+    section_clean = str(section_name or "").strip()
+    title_clean = str(title or "").strip()
+
+    if rules is None:
+        strategy_path = Path(init.STRATEGY_FILE)
+        if strategy_path.is_file():
+            loaded = yaml.safe_load(strategy_path.read_text(encoding="utf-8")) or {}
+            source_rules = loaded.get("title_regular") or []
+        else:
+            source_rules = []
+    else:
+        source_rules = rules
+
+    # Default save path for the section from bot_config
+    default_save_path = f"/AV/涩花/{section_clean}"
+    for sec in (init.bot_config.get("sehua_spider") or {}).get("sections") or []:
+        if sec.get("name") == section_clean and sec.get("save_path"):
+            default_save_path = str(sec["save_path"])
+            break
+
+    section_rules = [
+        (idx, rule)
+        for idx, rule in enumerate(source_rules)
+        if isinstance(rule, dict) and str(rule.get("section_name", "")).strip() == section_clean
+    ]
+
+    if not section_rules:
+        return {
+            "allowed": True,
+            "reason": f"版块「{section_clean}」未配置过滤规则，默认全部放行",
+            "matched_rule": None,
+            "save_path": default_save_path,
+            "section_rule_count": 0,
+            "evaluations": [],
+        }
+
+    evaluations: list[dict[str, Any]] = []
+    matched_rule: dict[str, Any] | None = None
+    final_save_path = ""
+
+    for idx, rule in section_rules:
+        strategy_name = str(
+            rule.get("strategy_name") or rule.get("name") or f"规则 #{idx + 1}"
+        ).strip()
+        pattern_raw = str(rule.get("pattern") or "").strip()
+        effective_pattern = pattern_raw or ".+"
+        require_heat = bool(rule.get("require_heat", False))
+        require_reward = bool(rule.get("require_reward", False))
+        specify_save_path = str(rule.get("specify_save_path") or "").strip()
+
+        regex_error: str | None = None
+        pattern_matched = False
+        try:
+            pattern_matched = bool(re.search(effective_pattern, title_clean, re.IGNORECASE))
+        except re.error as err:
+            regex_error = f"无效正则: {err}"
+
+        heat_ok = (not require_heat) or bool(has_heat)
+        reward_ok = (not require_reward) or bool(has_reward)
+        matched = (regex_error is None) and pattern_matched and heat_ok and reward_ok
+
+        eval_row = {
+            "index": idx,
+            "strategy_name": strategy_name,
+            "section_name": section_clean,
+            "pattern": pattern_raw or ".+ (默认全匹配)",
+            "require_heat": require_heat,
+            "require_reward": require_reward,
+            "specify_save_path": specify_save_path,
+            "pattern_matched": pattern_matched,
+            "heat_ok": heat_ok,
+            "reward_ok": reward_ok,
+            "matched": matched,
+            "error": regex_error,
+        }
+        evaluations.append(eval_row)
+
+        if matched and matched_rule is None:
+            matched_rule = eval_row
+            final_save_path = specify_save_path or default_save_path
+
+    if matched_rule is not None:
+        return {
+            "allowed": True,
+            "reason": f"命中策略「{matched_rule['strategy_name']}」",
+            "matched_rule": matched_rule,
+            "save_path": final_save_path,
+            "section_rule_count": len(section_rules),
+            "evaluations": evaluations,
+        }
+
+    return {
+        "allowed": False,
+        "reason": f"未命中版块「{section_clean}」下的 {len(section_rules)} 条规则，将被过滤",
+        "matched_rule": None,
+        "save_path": "",
+        "section_rule_count": len(section_rules),
+        "evaluations": evaluations,
     }

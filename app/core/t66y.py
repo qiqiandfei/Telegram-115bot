@@ -74,7 +74,7 @@ def _extract_magnet_sync(driver, url):
                         "origin": url,
                         "permissions": ["clipboardReadWrite", "clipboardSanitizedWrite"]
                     })
-                except:
+                except Exception:
                     pass
 
                 # 等待按钮出现并点击
@@ -104,7 +104,7 @@ def _extract_magnet_sync(driver, url):
                             xt = params.get('xt', [])
                             if xt:
                                 magnet = f"magnet:?xt={xt[0]}"
-                        except:
+                        except Exception:
                             pass
 
                         if magnet.startswith("magnet:"):
@@ -132,7 +132,7 @@ def _extract_magnet_sync(driver, url):
                 href = link.get_attribute("href")
                 if href and magnet_pattern.search(href):
                     return href
-            except:
+            except Exception:
                 continue
 
     except Exception as e:

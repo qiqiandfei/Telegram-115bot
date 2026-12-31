@@ -29,6 +29,7 @@ _ensure_module_paths()
 
 from app.utils.logger import Logger
 from app.utils.sqlitelib import *
+from app.utils.ttl_cache import BoundedTTLCache
 
 
 # 调试模式
@@ -52,6 +53,10 @@ aria2_client = None
 # 爬取状态
 CRAWL_SEHUA_STATUS = 0  # 涩花爬取状态
 CRAWL_JAV_STATUS = 0    # javbee爬取状态
+
+# 交互式待确认任务缓存（自动 48 小时过期并限制容量，防止长期运行内存泄漏）
+pending_tasks = BoundedTTLCache(maxsize=500, ttl=48 * 3600)
+pending_push_tasks = BoundedTTLCache(maxsize=500, ttl=48 * 3600)
 
 
 # yaml配置文件
@@ -555,6 +560,85 @@ def init_db():
             """
             CREATE INDEX IF NOT EXISTS idx_sehua_data_download_section_type_id
             ON sehua_data(is_download, section_name, movie_type, id DESC)
+            """
+        )
+        sqlite.execute_sql(
+            """
+            CREATE TABLE IF NOT EXISTS media_vault (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                media_type TEXT NOT NULL,
+                tmdb_id INTEGER,
+                title TEXT NOT NULL,
+                original_title TEXT DEFAULT '',
+                year TEXT DEFAULT '',
+                category_name TEXT DEFAULT '',
+                save_path TEXT DEFAULT '',
+                poster_url TEXT DEFAULT '',
+                rating REAL DEFAULT 0,
+                overview TEXT DEFAULT '',
+                note TEXT DEFAULT '',
+                source TEXT DEFAULT 'manual',
+                item_count INTEGER DEFAULT 0,
+                last_downloaded_at DATETIME,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        sqlite.execute_sql(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_media_vault_tmdb
+            ON media_vault(media_type, tmdb_id)
+            WHERE tmdb_id IS NOT NULL AND tmdb_id > 0
+            """
+        )
+        sqlite.execute_sql(
+            """
+            CREATE INDEX IF NOT EXISTS idx_media_vault_filter
+            ON media_vault(media_type, category_name, last_downloaded_at DESC)
+            """
+        )
+        sqlite.execute_sql(
+            """
+            CREATE TABLE IF NOT EXISTS media_vault_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                media_id INTEGER NOT NULL,
+                source_type TEXT DEFAULT 'magnet',
+                download_url TEXT NOT NULL,
+                url_hash TEXT NOT NULL,
+                season INTEGER,
+                episode_label TEXT DEFAULT '',
+                quality TEXT DEFAULT '',
+                size TEXT DEFAULT '',
+                file_name TEXT DEFAULT '',
+                save_path TEXT DEFAULT '',
+                downloaded_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (media_id) REFERENCES media_vault(id) ON DELETE CASCADE
+            )
+            """
+        )
+        sqlite.execute_sql(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_media_vault_items_dedup
+            ON media_vault_items(media_id, url_hash)
+            """
+        )
+        sqlite.execute_sql(
+            """
+            CREATE INDEX IF NOT EXISTS idx_media_vault_items_media
+            ON media_vault_items(media_id, season, downloaded_at DESC)
+            """
+        )
+        sqlite.execute_sql(
+            """
+            CREATE TABLE IF NOT EXISTS junk_video_sha1 (
+                sha1 TEXT PRIMARY KEY,
+                sample_name TEXT DEFAULT '',
+                file_size INTEGER DEFAULT 0,
+                hit_count INTEGER DEFAULT 1,
+                first_seen_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                last_seen_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            )
             """
         )
         sqlite.execute_sql(

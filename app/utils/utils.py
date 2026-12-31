@@ -119,7 +119,7 @@ def clean_magnet(magnet_link):
         xt = params.get('xt', [])
         if xt:
             return f"magnet:?xt={xt[0]}"
-    except:
+    except Exception:
         pass
     return magnet_link
 

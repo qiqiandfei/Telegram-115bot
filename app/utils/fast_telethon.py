@@ -148,7 +148,7 @@ async def download_file_parallel(client: TelegramClient, message, file_path, pro
         if os.path.exists(file_path):
             try:
                 os.remove(file_path)
-            except:
+            except Exception:
                 pass
         raise
 

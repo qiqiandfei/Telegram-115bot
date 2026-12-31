@@ -256,7 +256,16 @@ async def section_spider(section_name, date):
 
     try:
         for i, topic in enumerate(update_list):
-            url = _build_full_url(topic)
+            topic_data = (
+                topic
+                if isinstance(topic, dict)
+                else {
+                    "url": str(topic),
+                    "has_heat": False,
+                    "has_reward": False,
+                }
+            )
+            url = _build_full_url(topic_data.get("url", ""))
             init.logger.debug(f"正在处理第 {i+1}/{len(update_list)} 个话题: {url}")
             
             success = False
@@ -290,6 +299,8 @@ async def section_spider(section_name, date):
                     if html and len(html) > 1000:  # 确保获取到完整页面
                         result = await parse_topic(section_name, html, url, date)
                         if result and result.get('title'):
+                            result["has_heat"] = bool(topic_data.get("has_heat"))
+                            result["has_reward"] = bool(topic_data.get("has_reward"))
                             init.logger.debug(f"成功解析: {result.get('title', 'Unknown')}")
                             results.append(result)
                         else:
@@ -518,9 +529,27 @@ def parse_section_page(html_content, date, page_num, section_name):
         if not topic_date or topic_date != date:
             continue  # 跳过非当日的帖子
             
-        # 提前过滤标题
-        if not is_title_allowed(section_name, title):
-            init.logger.debug(f"标题[{title}]不满足[{section_name}]板块的规则，跳过!")
+        label_attrs = " ".join(
+            str(value)
+            for tag in thread.find_all(True)
+            for key, value in tag.attrs.items()
+            if key in {"title", "alt", "aria-label", "class", "id"}
+        )
+        label_attrs = f"{label_attrs} {thread.get_text(' ', strip=True)}"
+        has_heat = bool(re.search(r"热度", label_attrs, re.IGNORECASE))
+        has_reward = bool(
+            re.search(r"帖子被加分|加分", label_attrs, re.IGNORECASE)
+        )
+        topic = {
+            "url": "",
+            "title": title,
+            "has_heat": has_heat,
+            "has_reward": has_reward,
+        }
+        if not is_title_allowed(section_name, title, topic):
+            init.logger.debug(
+                f"标题[{title}]不满足[{section_name}]板块的标签策略，跳过!"
+            )
             continue
               
         # 提取链接（从标题的a标签的href属性）
@@ -528,7 +557,8 @@ def parse_section_page(html_content, date, page_num, section_name):
         if '-' in link:
             topic_id = link.split('-')[1]
             topic_link = f"forum.php?mod=viewthread&tid={topic_id}&extra=page%3D1"
-            topics.append(topic_link)
+            topic["url"] = topic_link
+            topics.append(topic)
             init.logger.info(f"找到今日帖子: {title}...")
     
     # 调试信息：显示找到的所有唯一日期
@@ -732,7 +762,26 @@ def save_sehua2db(results):
     return insert_count
         
         
-def is_title_allowed(section_name, title):
+def _rule_matches(rule, section_name, title, topic=None):
+    if rule.get("section_name", "") != section_name:
+        return False
+    pattern = str(rule.get("pattern") or ".+").strip()
+    if pattern and not re.search(pattern, title or "", re.IGNORECASE):
+        return False
+    if rule.get("require_heat", False) and not bool(
+        (topic or {}).get("has_heat")
+    ):
+        return False
+    if rule.get("require_reward", False) and not bool(
+        (topic or {}).get("has_reward")
+    ):
+        return False
+    return bool(pattern) or bool(rule.get("require_heat")) or bool(
+        rule.get("require_reward")
+    )
+
+
+def is_title_allowed(section_name, title, topic=None):
     yaml_path = init.STRATEGY_FILE
     strategy_config = read_yaml_file(yaml_path)
     if not strategy_config:
@@ -753,12 +802,8 @@ def is_title_allowed(section_name, title):
             return True
         
         for item in title_regular:
-            if item.get('section_name', '') == section_name:
-                pattern = item.get('pattern', '')
-                if not pattern:
-                    continue
-                if re.search(pattern, title, re.IGNORECASE):
-                    return True
+            if _rule_matches(item, section_name, title, topic):
+                return True
         
         return False
         
@@ -791,19 +836,15 @@ def match_strategy(result):
         
         # 有配置规则的section，需要匹配正则
         for item in title_regular:
-            if item.get('section_name', '') == current_section:
-                pattern = item.get('pattern', '')
-                if not pattern:
-                    continue
-                if re.search(pattern, result.get('title', ''), re.IGNORECASE):
-                    strategy_name = item.get('strategy_name', item.get('name', '未知策略'))
-                    init.logger.info(f"标题[{result.get('title', '')}]匹配正则[{strategy_name}]成功!")
-                    # 正确处理空值：如果specify_save_path为空值，使用默认路径
-                    specify_path = item.get('specify_save_path') or result.get('save_path')
-                    return True, specify_path
+            if _rule_matches(item, current_section, result.get('title', ''), result):
+                strategy_name = item.get('strategy_name', item.get('name', '未知策略'))
+                init.logger.info(
+                    f"标题[{result.get('title', '')}]匹配策略[{strategy_name}]成功!"
+                )
+                specify_path = item.get('specify_save_path') or result.get('save_path')
+                return True, specify_path
         
-        # 有配置规则但都不匹配（理论上不应发生，因为已提前过滤），回退到默认路径
-        return True, result.get('save_path')
+        return False, ""
         
     # 空的配置等同于无效策略，默认全部通过
     return True, result.get('save_path')

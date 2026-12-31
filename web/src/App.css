@@ -1111,6 +1111,40 @@
   grid-template-columns: minmax(140px, 0.75fr) minmax(240px, 1.2fr) minmax(280px, 1.35fr) 88px;
 }
 
+.path-list-fields-strategy {
+  min-width: 1000px;
+  align-items: end;
+  column-gap: 14px;
+}
+
+.path-list-fields-strategy .path-list-field:nth-child(3) {
+  min-width: 360px;
+}
+
+.path-list-fields-strategy .path-list-field:nth-child(4),
+.path-list-fields-strategy .path-list-field:nth-child(5) {
+  align-items: center;
+}
+
+.path-list-fields-strategy .path-list-field:nth-child(4) .ant-typography-secondary,
+.path-list-fields-strategy .path-list-field:nth-child(5) .ant-typography-secondary {
+  width: 64px;
+  text-align: center;
+}
+
+.path-list-fields-strategy .ant-switch {
+  flex: 0 0 auto;
+  min-width: 38px;
+  width: 38px;
+  height: 22px;
+  line-height: 22px;
+}
+
+.path-list-fields-strategy .ant-switch .ant-switch-handle {
+  width: 18px;
+  height: 18px;
+}
+
 .path-list-field-boolean {
   max-width: 88px;
 }
@@ -1334,6 +1368,11 @@
 
   .path-list-fields-javbus {
     grid-template-columns: 1fr;
+  }
+
+  .path-list-fields-strategy {
+    min-width: 0;
+    grid-template-columns: 1fr !important;
   }
 
   .path-list-field-boolean,

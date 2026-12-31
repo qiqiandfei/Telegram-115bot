@@ -1,4 +1,7 @@
+import asyncio
+import json
 import sqlite3
+from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter, Depends, Query, Request, Response
@@ -17,13 +20,19 @@ from app.web.auth import (
     validate_credentials,
 )
 from app.web.services.dashboard import (
+    _match_log_level,
+    _match_log_module,
+    get_115_overview,
     get_dashboard_summary,
     get_health,
+    get_log_alerts,
     get_logs,
     get_subscriptions,
     get_tasks,
     get_task_detail,
+    update_115_token,
 )
+from app.web.security import redact_text
 from app.web.services.operations import (
     _record_audit,
     get_operation,
@@ -36,6 +45,7 @@ from app.web.services.config_center import (
     get_config_schema,
     preview_config_changes,
     save_config_changes,
+    test_strategy_rules,
 )
 from app.web.services.telegram_session import (
     TelegramSessionError,
@@ -60,6 +70,24 @@ from app.web.services.strm_sync import (
     get_sync_directories,
     start_sync_job,
 )
+from app.web.services.media_vault import (
+    build_share_text,
+    delete_media_vault_entry,
+    delete_media_vault_item,
+    get_media_vault,
+    get_media_vault_filters,
+    record_media_vault_entry,
+    refresh_media_vault_tmdb,
+    send_media_share_to_telegram,
+    update_media_vault_note,
+)
+from app.web.services.media_tools import (
+    apply_series_organize,
+    get_quick_submit_categories,
+    list_pending_series_reviews,
+    preview_series_organize,
+    submit_quick_offline,
+)
 
 router = APIRouter()
 
@@ -76,6 +104,14 @@ class TaskActionRequest(BaseModel):
 
 class ConfigChangeRequest(BaseModel):
     changes: dict[str, object]
+
+
+class StrategyTestRequest(BaseModel):
+    section_name: str = Field(min_length=1, max_length=200)
+    title: str = Field(min_length=1, max_length=500)
+    has_heat: bool = False
+    has_reward: bool = False
+    rules: list[dict[str, object]] | None = None
 
 
 class TelegramSessionStartRequest(BaseModel):
@@ -103,6 +139,55 @@ class SehuaExportRequest(BaseModel):
 class StrmSyncStartRequest(BaseModel):
     directory: str = Field(min_length=1, max_length=1000)
     mode: Literal["incremental", "rebuild"] = "incremental"
+
+
+class MediaVaultCreateRequest(BaseModel):
+    media_type: Literal["movie", "series"] = "movie"
+    title: str = Field(min_length=1, max_length=300)
+    download_url: str = Field(min_length=5, max_length=4000)
+    save_path: str = Field(default="", max_length=1000)
+    category_name: str = Field(default="", max_length=100)
+    year: str = Field(default="", max_length=10)
+    season: int | None = Field(default=None, ge=1, le=99)
+    episode_label: str = Field(default="", max_length=100)
+    quality: str = Field(default="", max_length=100)
+    size: str = Field(default="", max_length=60)
+
+
+class MediaVaultNoteRequest(BaseModel):
+    note: str = Field(default="", max_length=500)
+
+
+class MediaVaultShareRequest(BaseModel):
+    media_ids: list[int] = Field(min_length=1, max_length=200)
+
+
+class QuickOfflineSubmitRequest(BaseModel):
+    links: list[str] = Field(min_length=1, max_length=200)
+    save_path: str = Field(min_length=1, max_length=1000)
+    media_type: Literal["movie", "series"] = "movie"
+    season: int | None = Field(default=None, ge=1, le=99)
+    title: str = Field(default="", max_length=300)
+
+
+class SeriesOrganizePreviewRequest(BaseModel):
+    source_path: str = Field(min_length=1, max_length=1000)
+    save_path: str = Field(min_length=1, max_length=1000)
+    series_name: str = Field(default="", max_length=300)
+    season: int = Field(default=1, ge=1, le=99)
+    episode_overrides: list[str] | None = None
+    filenames: list[str] | None = None
+
+
+class SeriesOrganizeApplyRequest(BaseModel):
+    source_path: str = Field(min_length=1, max_length=1000)
+    save_path: str = Field(min_length=1, max_length=1000)
+    series_name: str = Field(min_length=1, max_length=300)
+    season: int = Field(default=1, ge=1, le=99)
+    files: list[str] = Field(min_length=1, max_length=500)
+    episodes: list[str] = Field(min_length=1, max_length=500)
+    task_id: str | None = None
+    download_url: str = Field(default="", max_length=4000)
 
 
 @router.get("/auth/session")
@@ -210,6 +295,35 @@ def dashboard_summary(
     _: str = Depends(require_session),
 ):
     return get_dashboard_summary(days, bucket)
+
+
+class Update115TokenRequest(BaseModel):
+    access_token: str = Field(..., min_length=1, max_length=4096)
+    refresh_token: str = Field(..., min_length=1, max_length=4096)
+    verify: bool = True
+
+
+@router.get("/dashboard/115-overview")
+def dashboard_115_overview(
+    refresh: bool = Query(False),
+    _: str = Depends(require_session),
+):
+    return get_115_overview(force_refresh=refresh)
+
+
+@router.post("/dashboard/115-token")
+def dashboard_update_115_token(
+    payload: Update115TokenRequest,
+    _: str = Depends(require_session),
+):
+    result = update_115_token(
+        payload.access_token,
+        payload.refresh_token,
+        verify=payload.verify,
+    )
+    if not result.get("ok"):
+        return JSONResponse(status_code=400, content={"detail": result.get("message", "更新失败"), **result})
+    return result
 
 
 @router.get("/tasks")
@@ -408,6 +522,20 @@ def config_save(
         raise HTTPException(status_code=422, detail=str(error)) from error
 
 
+@router.post("/config/strategy/test")
+def config_strategy_test(
+    payload: StrategyTestRequest,
+    _: str = Depends(require_session),
+):
+    return test_strategy_rules(
+        section_name=payload.section_name,
+        title=payload.title,
+        has_heat=payload.has_heat,
+        has_reward=payload.has_reward,
+        rules=payload.rules,
+    )
+
+
 def _telegram_session_error(error: TelegramSessionError):
     from fastapi import HTTPException
 
@@ -536,8 +664,273 @@ async def telegram_session_cancel(
 
 @router.get("/logs")
 def logs(
-    level: Literal["all", "debug", "info", "warning", "error", "critical"] = "all",
+    level: Literal["all", "warn_error", "debug", "info", "warning", "error", "critical"] = "all",
     limit: int = Query(300, ge=10, le=1000),
+    keyword: str = Query("", max_length=200),
+    module: Literal["all", "sehua", "strm", "offline", "115", "web"] = "all",
     _: str = Depends(require_session),
 ):
-    return get_logs(level, limit)
+    return get_logs(level, limit, keyword=keyword, module=module)
+
+
+@router.get("/logs/alerts")
+def log_alerts(
+    hours: int = Query(24, ge=1, le=168),
+    limit: int = Query(12, ge=1, le=50),
+    _: str = Depends(require_session),
+):
+    return get_log_alerts(hours=hours, limit=limit)
+
+
+@router.get("/logs/stream")
+async def logs_stream(
+    request: Request,
+    level: Literal["all", "warn_error", "debug", "info", "warning", "error", "critical"] = "all",
+    keyword: str = Query("", max_length=200),
+    module: Literal["all", "sehua", "strm", "offline", "115", "web"] = "all",
+    _: str = Depends(require_session),
+):
+    log_path = Path(init.CONFIG) / "115bot.log"
+    keyword_clean = keyword.strip().lower()
+
+    async def event_generator():
+        offset = log_path.stat().st_size if log_path.is_file() else 0
+        yield f"event: ready\ndata: {json.dumps({'size': offset})}\n\n"
+        while not await request.is_disconnected():
+            await asyncio.sleep(1.0)
+            if not log_path.is_file():
+                continue
+            stat = log_path.stat()
+            if stat.st_size < offset:
+                offset = 0
+            if stat.st_size == offset:
+                continue
+            with log_path.open("rb") as file:
+                file.seek(offset)
+                chunk = file.read(min(stat.st_size - offset, 256 * 1024))
+                offset = file.tell()
+            new_lines = []
+            for raw_line in chunk.decode("utf-8", errors="replace").splitlines():
+                if not raw_line.strip():
+                    continue
+                redacted = redact_text(raw_line)
+                if not _match_log_level(redacted, level):
+                    continue
+                if not _match_log_module(redacted, module):
+                    continue
+                if keyword_clean and keyword_clean not in redacted.lower():
+                    continue
+                new_lines.append(redacted)
+            if new_lines:
+                payload = {
+                    "lines": new_lines,
+                    "size": stat.st_size,
+                }
+                yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@router.get("/media-vault/filters")
+def media_vault_filters(_: str = Depends(require_session)):
+    return get_media_vault_filters()
+
+
+@router.get("/media-vault")
+def media_vault_list(
+    page: int = Query(1, ge=1, le=1000),
+    page_size: int = Query(20, ge=1, le=100),
+    media_type: Literal["all", "movie", "series"] = "all",
+    category_name: str = Query("", max_length=100),
+    year: str = Query("", max_length=10),
+    keyword: str = Query("", max_length=200),
+    _: str = Depends(require_session),
+):
+    return get_media_vault(
+        page=page,
+        page_size=page_size,
+        media_type=media_type,
+        category_name=category_name,
+        year=year,
+        keyword=keyword,
+    )
+
+
+@router.post("/media-vault/items")
+def media_vault_create(
+    payload: MediaVaultCreateRequest,
+    username: str = Depends(require_session),
+):
+    from app.utils.cover_capture import fetch_tmdb_rich_metadata
+
+    meta = fetch_tmdb_rich_metadata(
+        payload.media_type,
+        payload.title,
+        year=payload.year or None,
+    )
+    media_id = record_media_vault_entry(
+        media_type=payload.media_type,
+        title=payload.title,
+        original_title=meta["original_title"],
+        tmdb_id=meta["tmdb_id"],
+        year=payload.year or meta["year"],
+        release_date=meta["release_date"],
+        country=meta["country"],
+        actors=meta["actors"],
+        genres=meta["genres"],
+        poster_url=meta["post_url"],
+        rating=meta["rating"],
+        overview=meta["overview"],
+        download_url=payload.download_url,
+        save_path=payload.save_path,
+        category_name=payload.category_name,
+        season=payload.season,
+        episode_label=payload.episode_label,
+        quality=payload.quality,
+        size=payload.size,
+        source="web",
+    )
+    _record_audit(username, "media_vault.create", payload.title, "completed", {"media_id": media_id})
+    return {"media_id": media_id}
+
+
+@router.post("/media-vault/{media_id}/refresh-tmdb")
+def media_vault_refresh_tmdb(
+    media_id: int,
+    _: str = Depends(require_session),
+):
+    updated = refresh_media_vault_tmdb(media_id)
+    if updated is None:
+        return JSONResponse(status_code=404, content={"detail": "记录不存在"})
+    return updated
+
+
+@router.patch("/media-vault/{media_id}/note")
+def media_vault_update_note(
+    media_id: int,
+    payload: MediaVaultNoteRequest,
+    _: str = Depends(require_session),
+):
+    ok = update_media_vault_note(media_id, payload.note)
+    if not ok:
+        return JSONResponse(status_code=404, content={"detail": "记录不存在"})
+    return {"updated": True}
+
+
+@router.delete("/media-vault/{media_id}")
+def media_vault_delete(
+    media_id: int,
+    username: str = Depends(require_session),
+):
+    ok = delete_media_vault_entry(media_id)
+    if not ok:
+        return JSONResponse(status_code=404, content={"detail": "记录不存在"})
+    _record_audit(username, "media_vault.delete", str(media_id), "completed")
+    return {"deleted": True}
+
+
+@router.delete("/media-vault/items/{item_id}")
+def media_vault_delete_item(
+    item_id: int,
+    username: str = Depends(require_session),
+):
+    ok = delete_media_vault_item(item_id)
+    if not ok:
+        return JSONResponse(status_code=404, content={"detail": "资源链接不存在"})
+    _record_audit(username, "media_vault.delete_item", str(item_id), "completed")
+    return {"deleted": True}
+
+
+@router.post("/media-vault/share-text")
+def media_vault_share_text(
+    payload: MediaVaultShareRequest,
+    _: str = Depends(require_session),
+):
+    return {"text": build_share_text(payload.media_ids)}
+
+
+@router.post("/media-vault/share/telegram")
+def media_vault_share_telegram(
+    payload: MediaVaultShareRequest,
+    username: str = Depends(require_session),
+):
+    try:
+        result = send_media_share_to_telegram(payload.media_ids)
+        _record_audit(username, "media_vault.share_telegram", f"{len(payload.media_ids)} items", "completed")
+        return result
+    except (ValueError, RuntimeError) as error:
+        return JSONResponse(status_code=400, content={"detail": str(error)})
+
+
+@router.get("/quick-offline/categories")
+def quick_offline_categories(_: str = Depends(require_session)):
+    return {"items": get_quick_submit_categories()}
+
+
+@router.post("/quick-offline/submit")
+def quick_offline_submit(
+    payload: QuickOfflineSubmitRequest,
+    username: str = Depends(require_session),
+):
+    try:
+        return submit_quick_offline(
+            username=username,
+            links=payload.links,
+            save_path=payload.save_path,
+            media_type=payload.media_type,
+            season=payload.season,
+            title=payload.title,
+        )
+    except (ValueError, RuntimeError) as error:
+        return JSONResponse(status_code=400, content={"detail": str(error)})
+
+
+@router.get("/series-organizer/pending")
+def series_organizer_pending(_: str = Depends(require_session)):
+    return {"items": list_pending_series_reviews()}
+
+
+@router.post("/series-organizer/preview")
+def series_organizer_preview(
+    payload: SeriesOrganizePreviewRequest,
+    _: str = Depends(require_session),
+):
+    try:
+        return preview_series_organize(
+            source_path=payload.source_path,
+            save_path=payload.save_path,
+            series_name=payload.series_name,
+            season=payload.season,
+            episode_overrides=payload.episode_overrides,
+            filenames=payload.filenames,
+        )
+    except (ValueError, RuntimeError) as error:
+        return JSONResponse(status_code=400, content={"detail": str(error)})
+
+
+@router.post("/series-organizer/apply")
+def series_organizer_apply(
+    payload: SeriesOrganizeApplyRequest,
+    username: str = Depends(require_session),
+):
+    try:
+        return apply_series_organize(
+            username=username,
+            source_path=payload.source_path,
+            save_path=payload.save_path,
+            series_name=payload.series_name,
+            season=payload.season,
+            files=payload.files,
+            episodes=payload.episodes,
+            task_id=payload.task_id,
+            download_url=payload.download_url,
+        )
+    except (ValueError, RuntimeError) as error:
+        return JSONResponse(status_code=400, content={"detail": str(error)})

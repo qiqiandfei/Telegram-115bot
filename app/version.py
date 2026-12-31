@@ -1,4 +1,4 @@
-BOT_VERSION = "v3.5.2"
+BOT_VERSION = "v3.5.3"
 
 
 def get_version() -> str:
